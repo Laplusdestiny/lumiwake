@@ -6,6 +6,8 @@
 //! - `/preview/{generation}/{index}` 表示用（最大 2560px）
 //! - `/thumb/{generation}/{index}` フィルムストリップ用
 //! - `/grid/{generation}/{index}` 一覧用（最大 480px。先読みとは別のキャッシュ）
+//! - `/ref/{generation}/{id}`・`/refpreview/{generation}/{id}` 類似画像の確認で比べる振り分け先の画像
+//!   （一覧用・比較用。`id` は参照番号）
 //! - `/conflict/{generation}/{incoming|existing}` 同名ファイルの比較用
 
 use crate::decoder::{self, Encoded};
@@ -40,7 +42,13 @@ enum Route {
     Preview(usize),
     Thumb(usize),
     Grid(usize),
-    Conflict { incoming: bool },
+    /// 振り分け先の画像の一覧用サムネイル
+    Ref(usize),
+    /// 振り分け先の画像の比較用（表示用の大きさ）
+    RefPreview(usize),
+    Conflict {
+        incoming: bool,
+    },
 }
 
 fn parse(path: &str) -> Option<(u64, Route)> {
@@ -55,6 +63,8 @@ fn parse(path: &str) -> Option<(u64, Route)> {
         "preview" => Route::Preview(arg.parse().ok()?),
         "thumb" => Route::Thumb(arg.parse().ok()?),
         "grid" => Route::Grid(arg.parse().ok()?),
+        "ref" => Route::Ref(arg.parse().ok()?),
+        "refpreview" => Route::RefPreview(arg.parse().ok()?),
         "conflict" => Route::Conflict {
             incoming: match arg {
                 "incoming" => true,
@@ -69,6 +79,9 @@ fn parse(path: &str) -> Option<(u64, Route)> {
 
 fn serve(state: &AppState, path: &str) -> Result<Encoded, String> {
     let (generation, req) = parse(path).ok_or("不正な URL です")?;
+    if let Route::Ref(id) | Route::RefPreview(id) = req {
+        return serve_reference(state, generation, id, matches!(req, Route::Ref(_)));
+    }
     let (key, file): (Option<PathBuf>, PathBuf) = {
         let guard = state.session();
         let s = guard.as_ref().filter(|s| s.generation == generation).ok_or("古い画面からの要求です")?;
@@ -81,6 +94,7 @@ fn serve(state: &AppState, path: &str) -> Result<Encoded, String> {
                 let c = s.session.pending_conflict().ok_or("同名ファイルの確認中ではありません")?;
                 (None, if incoming { c.incoming.clone() } else { c.existing.clone() })
             }
+            Route::Ref(_) | Route::RefPreview(_) => unreachable!("振り分け先の画像は serve_reference で返す"),
         }
     };
     match key {
@@ -106,6 +120,27 @@ fn serve(state: &AppState, path: &str) -> Result<Encoded, String> {
     }
 }
 
+/// 振り分け先の画像。読むだけで、ファイルには何もしない
+fn serve_reference(state: &AppState, generation: u64, id: usize, thumbnail: bool) -> Result<Encoded, String> {
+    let path = {
+        let refs = state.references();
+        if refs.generation != generation {
+            return Err("古い画面からの要求です".into());
+        }
+        refs.items.get(id).ok_or("画像が見つかりません")?.path.clone()
+    };
+    if thumbnail {
+        // 一覧のサムネイルと同じキャッシュと、同時デコード数の制限を使う
+        let thumb = state
+            .grid_cache
+            .get_or_load(&path, || state.grid_limit.run(|| decoder::make_grid_thumb(&state.registry, &path)))?;
+        Ok((*thumb).clone())
+    } else {
+        let preview = state.cache.get_or_load(&path, || decoder::make_preview(&state.registry, &path))?;
+        Ok(preview.full.clone())
+    }
+}
+
 /// 元の場所が `original` の画像が今ある場所（仕分け元を読み直していたら `None`）
 fn current_location(state: &AppState, original: &Path) -> Option<PathBuf> {
     let guard = state.session();
@@ -121,6 +156,8 @@ mod tests {
     fn parses_urls() {
         assert!(matches!(parse("/preview/3/12"), Some((3, Route::Preview(12)))));
         assert!(matches!(parse("/grid/1/4"), Some((1, Route::Grid(4)))));
+        assert!(matches!(parse("/ref/2/0"), Some((2, Route::Ref(0)))));
+        assert!(matches!(parse("/refpreview/2/3"), Some((2, Route::RefPreview(3)))));
         assert!(matches!(parse("/thumb/1/0"), Some((1, Route::Thumb(0)))));
         assert!(matches!(parse("/conflict/2/existing"), Some((2, Route::Conflict { incoming: false }))));
         assert!(parse("/preview/x/1").is_none());
@@ -217,6 +254,23 @@ mod tests {
             b.join().unwrap();
         }
         assert_eq!(request.join().unwrap(), Ok((300, 200)), "移動先から読む");
+    }
+
+    #[test]
+    fn serves_reference_images_by_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = state_with_session(dir.path());
+        let kept = dir.path().join("kept.png");
+        write_dummy(&kept, 300, 200);
+        *state.references() = crate::state::ReferenceSet {
+            generation: 1,
+            items: vec![crate::similar::references::Reference { path: kept, label: "風景".into() }],
+        };
+        assert_eq!(size(&serve(&state, "/ref/1/0").unwrap()), (300, 200));
+        assert_eq!(size(&serve(&state, "/refpreview/1/0").unwrap()), (300, 200));
+        assert!(serve(&state, "/ref/2/0").unwrap_err().contains("古い画面"));
+        assert!(serve(&state, "/refpreview/2/0").unwrap_err().contains("古い画面"));
+        assert!(serve(&state, "/ref/1/5").unwrap_err().contains("見つかりません"));
     }
 
     #[test]
