@@ -11,8 +11,9 @@ use crate::scanner::{self, ScanOptions};
 use crate::similar::group::{Candidate, MemberId};
 use crate::similar::scan::{ScanJob, ScanStatus};
 use crate::similar::{self, MAX_DISTANCE_LIMIT};
-use crate::state::{location, AppState, SessionState};
+use crate::state::{location, AppState, ReferenceSet, SessionState};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -527,10 +528,22 @@ pub fn list_items(state: State<'_, AppState>) -> CmdResult<GridList> {
 const STALE_SIMILAR: &str = "画像の並びが変わりました。類似画像を開き直してください";
 const INVALID_SELECTION: &str = "選んだ画像の状態が変わりました。もう一度選んでください";
 
+/// 振り分け先の画像（比べるために見せるだけで、削除しない）
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReferenceView {
+    /// 参照番号（画像の要求と「これだけ残す」に使う）
+    id: usize,
+    /// 印に出す文字（「風景」「風景／2025」）
+    label: String,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SimilarMember {
-    index: usize,
+    /// 仕分け元の画像の番号。振り分け先の画像は None
+    index: Option<usize>,
+    reference: Option<ReferenceView>,
     name: String,
     width: u32,
     height: u32,
@@ -560,21 +573,43 @@ pub struct SimilarGroups {
     groups: Vec<SimilarGroup>,
 }
 
-/// まだ振り分けていない画像の類似判定を、バックグラウンドで始める（判定済みの画像は読み直さない）
+/// まだ振り分けていない画像と、比較に含める振り分け先の画像の類似判定を、バックグラウンドで始める
+/// （判定済みの画像は読み直さない）。振り分け先の中を読むので、画面を止めないよう非同期のコマンドにする
 #[tauri::command]
-pub fn start_similar_scan(state: State<'_, AppState>) -> CmdResult<ScanStatus> {
-    let (generation, jobs) = {
+pub async fn start_similar_scan(state: State<'_, AppState>) -> CmdResult<ScanStatus> {
+    let (generation, mut jobs, skip) = {
         let guard = state.session();
         let s = guard.as_ref().ok_or("仕分け元フォルダが読み込まれていません")?;
-        let jobs = s
+        let jobs: Vec<ScanJob> = s
             .session
             .items()
             .iter()
             .filter(|item| item.status.is_open())
             .map(|item| ScanJob { key: item.path.clone(), path: location(&item.path, &item.status).to_path_buf() })
             .collect();
-        (s.generation, jobs)
+        // 仕分け元の画像（「振り分け先フォルダの画像も含める」で読み込んだものを含む）と、
+        // このセッションで振り分け先へ移動した画像は、振り分け先にある画像として出さない
+        let mut skip: HashSet<PathBuf> = s.session.items().iter().map(|item| item.path.clone()).collect();
+        for (_, to) in crate::state::moved_images(std::iter::once(&s.session)) {
+            skip.insert(dunce::canonicalize(&to).unwrap_or(to));
+        }
+        (s.generation, jobs, skip)
     };
+    let (targets, trash) = {
+        let c = state.config();
+        (c.config.targets.clone(), c.config.general.delete_folder.clone())
+    };
+    let registry = state.registry.clone();
+    let refs = tauri::async_runtime::spawn_blocking(move || {
+        similar::references::collect(&targets, trash.as_deref(), &skip, |f| registry.supports(f))
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    jobs.extend(refs.iter().map(|r| ScanJob { key: r.path.clone(), path: r.path.clone() }));
+    // 集めている間に仕分け元を読み直していたら、古い一覧は使わない
+    if state.session().as_ref().is_some_and(|s| s.generation == generation) {
+        *state.references() = ReferenceSet { generation, items: refs };
+    }
     let workers = similar::scan_workers(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2));
     let (registry, prints) = (state.registry.clone(), state.prints.clone());
     let load = Arc::new(move |p: &Path| similar::fingerprint_cached(&registry, &prints, p));
@@ -591,7 +626,7 @@ pub fn similar_status(state: State<'_, AppState>) -> ScanStatus {
 #[tauri::command]
 pub async fn similar_groups(state: State<'_, AppState>, max_distance: u32) -> CmdResult<SimilarGroups> {
     // ファイルを読み比べる間（完全一致の確認）にセッションを止めないよう、必要な情報を写してから判定する
-    let (generation, current, candidates) = {
+    let (generation, current, mut candidates) = {
         let guard = state.session();
         let s = guard.as_ref().ok_or("仕分け元フォルダが読み込まれていません")?;
         let candidates: Vec<Candidate> = s
@@ -607,7 +642,21 @@ pub async fn similar_groups(state: State<'_, AppState>, max_distance: u32) -> Cm
             .collect();
         (s.generation, s.session.current(), candidates)
     };
-    let by_index = |index: usize| candidates.iter().find(|c| c.id == MemberId::Source(index));
+    // 振り分け先の画像（今の世代で集めたものだけ）
+    let labels: Vec<String> = {
+        let refs = state.references();
+        if refs.generation == generation {
+            for (id, r) in refs.items.iter().enumerate() {
+                if let Some(print) = state.similar.get(&r.path) {
+                    candidates.push(Candidate { id: MemberId::Reference(id), path: r.path.clone(), print });
+                }
+            }
+            refs.items.iter().map(|r| r.label.clone()).collect()
+        } else {
+            Vec::new()
+        }
+    };
+    let by_id = |id: MemberId| candidates.iter().find(|c| c.id == id);
     // 一度読み比べた組は覚えておく（閾値を動かすたび・操作のたびに読み直さない）
     let same_bytes = |a: &Path, b: &Path| state.similar.exact(a, b, || similar::group::same_bytes(a, b));
     let groups = similar::group::group(&candidates, max_distance.min(MAX_DISTANCE_LIMIT), same_bytes)
@@ -617,10 +666,14 @@ pub async fn similar_groups(state: State<'_, AppState>, max_distance: u32) -> Cm
                 .members
                 .iter()
                 .filter_map(|m| {
-                    let MemberId::Source(index) = m.id else { return None };
-                    let c = by_index(index)?;
+                    let c = by_id(m.id)?;
+                    let (index, reference) = match m.id {
+                        MemberId::Source(i) => (Some(i), None),
+                        MemberId::Reference(id) => (None, Some(ReferenceView { id, label: labels.get(id)?.clone() })),
+                    };
                     Some(SimilarMember {
                         index,
+                        reference,
                         name: fileops::file_name(&c.path),
                         width: c.print.width,
                         height: c.print.height,
@@ -628,7 +681,7 @@ pub async fn similar_groups(state: State<'_, AppState>, max_distance: u32) -> Cm
                         similarity: m.similarity,
                         largest_resolution: m.largest_resolution,
                         largest_size: m.largest_size,
-                        current: current == Some(index),
+                        current: index.is_some() && current == index,
                     })
                 })
                 .collect(),
@@ -684,6 +737,39 @@ pub fn keep_only(
         let open = |i: &usize| s.session.items().get(*i).is_some_and(|item| item.status.is_open());
         let distinct = others.iter().enumerate().all(|(n, i)| *i != keep && !others[..n].contains(i));
         if others.is_empty() || !distinct || !open(&keep) || !others.iter().all(open) {
+            return Err(INVALID_SELECTION.into());
+        }
+        let mut deleted = 0;
+        for &index in &others {
+            if let Err(e) = s.session.delete_at(index, DeletionReason::Similar) {
+                return Ok((deleted, Some(e.to_string())));
+            }
+            deleted += 1;
+        }
+        Ok((deleted, None))
+    })?;
+    Ok(KeepOnlyResult { view, deleted, error })
+}
+
+/// 振り分け先の画像 `reference` を残し、同じグループの仕分け元の画像 `others` を削除予定にする。
+/// 振り分け先の画像は削除の対象にならない（`others` は仕分け元の番号だけ）。
+/// 対象が 1 枚でもおかしければ何もしない。途中で失敗したらそこで止める
+#[tauri::command]
+pub fn keep_reference(
+    state: State<'_, AppState>,
+    generation: u64,
+    reference: usize,
+    others: Vec<usize>,
+) -> CmdResult<KeepOnlyResult> {
+    let known = {
+        let refs = state.references();
+        refs.generation == generation && reference < refs.items.len()
+    };
+    let ((deleted, error), view) = with_session(&state, |s| {
+        check_generation(s, generation)?;
+        let open = |i: &usize| s.session.items().get(*i).is_some_and(|item| item.status.is_open());
+        let distinct = others.iter().enumerate().all(|(n, i)| !others[..n].contains(i));
+        if !known || others.is_empty() || !distinct || !others.iter().all(open) {
             return Err(INVALID_SELECTION.into());
         }
         let mut deleted = 0;
@@ -1274,7 +1360,7 @@ mod tests {
 
         /// 判定を始めて、終わるまで待つ
         fn scan(&self) -> ScanStatus {
-            start_similar_scan(self.state()).unwrap();
+            tauri::async_runtime::block_on(start_similar_scan(self.state())).unwrap();
             let start = Instant::now();
             loop {
                 let st = similar_status(self.state());
@@ -1288,7 +1374,7 @@ mod tests {
 
         fn groups(&self) -> Vec<Vec<usize>> {
             let list = groups_at(self, crate::similar::DEFAULT_MAX_DISTANCE).unwrap();
-            list.groups.iter().map(|g| g.members.iter().map(|m| m.index).collect()).collect()
+            list.groups.iter().map(|g| g.members.iter().filter_map(|m| m.index).collect()).collect()
         }
 
         fn pending(&self) -> Vec<PendingDeletion> {
@@ -1424,10 +1510,132 @@ mod tests {
         assert_eq!((st.done, st.total, st.failed, st.running), (3, 3, 0, false));
     }
 
+    // ---- 振り分け先の画像とも比べる（#19） ----
+
+    impl Fixture {
+        /// 振り分け先 `rel` を類似画像の比較に含める／含めない
+        fn set_similar(&self, rel: &str, on: bool) {
+            let mut config = self.config().config;
+            let path = self.path(rel);
+            config.targets.iter_mut().filter(|t| t.path == path).for_each(|t| t.similar = on);
+            save_config(self.state(), config).unwrap();
+        }
+
+        /// 振り分け先 `rel` に、仕分け元の dup-a.png と同じ画像を置く
+        fn put_kept_copy(&self, rel: &str) {
+            scene(7, 160, 120).save(self.path(rel)).unwrap();
+        }
+    }
+
+    /// 振り分け先の画像（参照画像）を含むグループ: (参照番号, 印, 仕分け元の番号)
+    fn reference_groups(f: &Fixture) -> Vec<(usize, String, Vec<usize>)> {
+        let list = groups_at(f, crate::similar::DEFAULT_MAX_DISTANCE).unwrap();
+        list.groups
+            .iter()
+            .filter_map(|g| {
+                let r = g.members.iter().find_map(|m| m.reference.as_ref())?;
+                let sources = g.members.iter().filter_map(|m| m.index).collect();
+                Some((r.id, r.label.clone(), sources))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn similar_groups_include_images_in_targets_marked_similar() {
+        let f = Fixture::new();
+        f.set_similar("a", true);
+        f.put_kept_copy("a/kept.png");
+        f.start_with_duplicates();
+        f.scan();
+        let refs = reference_groups(&f);
+        assert_eq!(refs.len(), 1);
+        let (_, label, sources) = &refs[0];
+        assert_eq!(label, "a");
+        assert_eq!(sources, &[3, 4], "dup-a と dup-b のグループに振り分け先の画像が加わる");
+        let list = groups_at(&f, crate::similar::DEFAULT_MAX_DISTANCE).unwrap();
+        let member = list.groups.iter().flat_map(|g| &g.members).find(|m| m.reference.is_some()).unwrap();
+        assert_eq!((member.index, member.current), (None, false));
+    }
+
+    #[test]
+    fn targets_not_marked_similar_are_not_compared() {
+        let f = Fixture::new();
+        f.put_kept_copy("a/kept.png");
+        f.start_with_duplicates();
+        f.scan();
+        assert!(reference_groups(&f).is_empty(), "既定では振り分け先とは比べない");
+    }
+
+    #[test]
+    fn turning_similar_off_drops_the_target_on_the_next_scan() {
+        let f = Fixture::new();
+        f.set_similar("a", true);
+        f.put_kept_copy("a/kept.png");
+        f.start_with_duplicates();
+        f.scan();
+        assert_eq!(reference_groups(&f).len(), 1);
+        f.set_similar("a", false);
+        f.scan();
+        assert!(reference_groups(&f).is_empty());
+    }
+
+    #[test]
+    fn keep_reference_deletes_the_source_copies_only() {
+        let f = Fixture::new();
+        f.set_similar("a", true);
+        f.put_kept_copy("a/kept.png");
+        let v = f.start_with_duplicates();
+        f.scan();
+        let (id, _, sources) = reference_groups(&f).remove(0);
+        let r = keep_reference(f.state(), v.generation, id, sources.clone()).unwrap();
+        assert_eq!((r.deleted, r.error), (2, None));
+        assert_eq!(f.pending().len(), 2, "仕分け元の 2 枚を削除予定にする");
+        assert!(f.path("a/kept.png").exists(), "振り分け先の画像には触れない");
+        assert!(reference_groups(&f).is_empty(), "仕分け元がいなくなったグループは出ない");
+    }
+
+    #[test]
+    fn keep_reference_rejects_stale_or_invalid_requests() {
+        let f = Fixture::new();
+        f.set_similar("a", true);
+        f.put_kept_copy("a/kept.png");
+        let v = f.start_with_duplicates();
+        f.scan();
+        let (id, _, sources) = reference_groups(&f).remove(0);
+        let err = |r: CmdResult<KeepOnlyResult>| r.err().unwrap();
+        assert_eq!(err(keep_reference(f.state(), v.generation + 1, id, sources.clone())), STALE_SIMILAR);
+        assert_eq!(err(keep_reference(f.state(), v.generation, 99, sources.clone())), INVALID_SELECTION);
+        assert_eq!(err(keep_reference(f.state(), v.generation, id, vec![])), INVALID_SELECTION);
+        assert_eq!(err(keep_reference(f.state(), v.generation, id, vec![3, 3])), INVALID_SELECTION);
+        delete_similar(f.state(), v.generation, 3).unwrap();
+        assert_eq!(err(keep_reference(f.state(), v.generation, id, sources)), INVALID_SELECTION, "処理済みの画像");
+        assert_eq!(f.pending().len(), 1, "拒否したときは何も削除しない");
+    }
+
+    #[test]
+    fn moved_images_are_not_listed_as_references() {
+        let f = Fixture::new();
+        f.set_similar("a", true);
+        f.start();
+        f.act(ActionArg::Move { target: 0 }); // 1.png → a/1.png
+        f.scan();
+        let refs = f.state().references().items.iter().map(|r| r.path.clone()).collect::<Vec<_>>();
+        assert!(!refs.contains(&f.scanned("a/1.png")), "今振り分けた画像は振り分け先にある画像として出さない");
+    }
+
+    #[test]
+    fn images_loaded_with_include_targets_are_not_listed_twice() {
+        let f = Fixture::new();
+        f.set_similar("a", true);
+        start_parent(&f, true);
+        f.scan();
+        assert!(f.state().references().items.is_empty(), "a の画像は仕分け元としてだけ出る");
+    }
+
     #[test]
     fn similar_commands_fail_before_loading_a_folder() {
         let f = Fixture::new();
-        assert!(start_similar_scan(f.state()).is_err());
+        assert!(tauri::async_runtime::block_on(start_similar_scan(f.state())).is_err());
         assert!(groups_at(&f, 6).is_err());
         assert!(delete_similar(f.state(), 1, 0).is_err());
         assert!(keep_only(f.state(), 1, 0, vec![1]).is_err());
@@ -1626,7 +1834,7 @@ mod tests {
         save_config(f.state(), config).unwrap();
         let generation = get_session(f.state()).unwrap().generation;
 
-        let st = start_similar_scan(f.state()).unwrap();
+        let st = tauri::async_runtime::block_on(start_similar_scan(f.state())).unwrap();
         assert_eq!(st, ScanStatus { generation, done: 5, total: 5, running: false, failed: 0 }, "読み直さない");
         assert_eq!(f.groups(), [vec![0, 1], vec![2, 3, 4]], "新しい番号でグループを返す");
     }
