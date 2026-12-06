@@ -20,11 +20,25 @@ pub struct Fingerprint {
     pub size: u64,
 }
 
+/// グループの中の画像。仕分け元の画像が先、それぞれ番号の順に並ぶ
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MemberId {
+    /// 仕分け元の画像（セッションでの番号）
+    Source(usize),
+    /// 振り分け先の画像（参照番号）。比べるために見せるだけで、削除しない
+    Reference(usize),
+}
+
+impl MemberId {
+    fn is_reference(self) -> bool {
+        matches!(self, MemberId::Reference(_))
+    }
+}
+
 /// グループ化の対象
 #[derive(Debug, Clone)]
 pub struct Candidate {
-    /// セッションでの画像の番号
-    pub index: usize,
+    pub id: MemberId,
     /// 今ある場所（名前の比較と、完全一致の読み比べに使う）
     pub path: PathBuf,
     pub print: Fingerprint,
@@ -44,7 +58,7 @@ pub struct Group {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {
-    pub index: usize,
+    pub id: MemberId,
     /// グループ内で最も近い相手との類似度（%）
     pub similarity: u8,
     /// 画素数が単独で最大
@@ -53,10 +67,11 @@ pub struct Member {
     pub largest_size: bool,
 }
 
-/// ハッシュの距離が `max_distance` 以下の画像をつないでグループにする（2 枚以上のものだけ）
+/// ハッシュの距離が `max_distance` 以下の画像をつないでグループにする（2 枚以上のものだけ）。
+/// 振り分け先の画像どうしは比べず（枚数が多くても総当たりが増えない）、仕分け元の画像を含まないグループは出さない
 pub fn group(candidates: &[Candidate], max_distance: u32, same_bytes: impl Fn(&Path, &Path) -> bool) -> Vec<Group> {
     let mut sorted: Vec<&Candidate> = candidates.iter().collect();
-    sorted.sort_by_key(|c| c.index);
+    sorted.sort_by_key(|c| c.id);
     let n = sorted.len();
 
     // 総当たりで比べ、近い組をつなぐ。あわせて各画像の「最も近い相手」との距離を覚える
@@ -64,6 +79,9 @@ pub fn group(candidates: &[Candidate], max_distance: u32, same_bytes: impl Fn(&P
     let mut nearest = vec![u32::MAX; n];
     for i in 0..n {
         for j in i + 1..n {
+            if sorted[i].id.is_reference() && sorted[j].id.is_reference() {
+                continue;
+            }
             let d = distance(sorted[i].print.hash, sorted[j].print.hash);
             if d <= max_distance {
                 nearest[i] = nearest[i].min(d);
@@ -80,7 +98,11 @@ pub fn group(candidates: &[Candidate], max_distance: u32, same_bytes: impl Fn(&P
         let root = find(&mut parent, i);
         members_of[root].push(i);
     }
-    members_of.into_iter().filter(|m| m.len() > 1).map(|m| describe(&sorted, &m, &nearest, &same_bytes)).collect()
+    members_of
+        .into_iter()
+        .filter(|m| m.len() > 1 && m.iter().any(|&i| !sorted[i].id.is_reference()))
+        .map(|m| describe(&sorted, &m, &nearest, &same_bytes))
+        .collect()
 }
 
 fn find(parent: &mut [usize], mut i: usize) -> usize {
@@ -116,7 +138,7 @@ fn describe(
         members: members
             .iter()
             .map(|&i| Member {
-                index: of(i).index,
+                id: of(i).id,
                 similarity: similarity_percent(nearest[i]),
                 largest_resolution: largest_resolution == Some(i),
                 largest_size: largest_size == Some(i),
@@ -167,7 +189,18 @@ mod tests {
     use std::cell::Cell;
 
     fn cand(index: usize, name: &str, hash: u64, (width, height): (u32, u32), size: u64) -> Candidate {
-        Candidate { index, path: PathBuf::from("src").join(name), print: Fingerprint { hash, width, height, size } }
+        let print = Fingerprint { hash, width, height, size };
+        Candidate { id: MemberId::Source(index), path: PathBuf::from("src").join(name), print }
+    }
+
+    /// 振り分け先の画像（参照画像）
+    fn refc(id: usize, hash: u64, (width, height): (u32, u32)) -> Candidate {
+        let print = Fingerprint { hash, width, height, size: 500 + id as u64 };
+        Candidate { id: MemberId::Reference(id), path: PathBuf::from("target").join(format!("r{id}.jpg")), print }
+    }
+
+    fn ids(g: &Group) -> Vec<MemberId> {
+        g.members.iter().map(|m| m.id).collect()
     }
 
     /// 名前・解像度・サイズがばらばらで、ハッシュだけ指定した候補
@@ -180,7 +213,45 @@ mod tests {
     }
 
     fn indexes(g: &Group) -> Vec<usize> {
-        g.members.iter().map(|m| m.index).collect()
+        g.members
+            .iter()
+            .map(|m| match m.id {
+                MemberId::Source(i) => i,
+                MemberId::Reference(_) => panic!("振り分け先の画像は番号を持たない"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn references_join_groups_with_source_images() {
+        let c = [plain(0, 0), refc(0, 0b11, (100, 100)), plain(1, u64::MAX)];
+        let g = group(&c, 6, never);
+        assert_eq!(g.len(), 1);
+        assert_eq!(ids(&g[0]), [MemberId::Source(0), MemberId::Reference(0)]);
+    }
+
+    #[test]
+    fn references_alone_never_form_a_group() {
+        let c = [plain(0, u64::MAX), refc(0, 0, (100, 100)), refc(1, 0, (100, 100))];
+        assert!(group(&c, 6, never).is_empty(), "振り分け先どうしの重複は出さない");
+    }
+
+    #[test]
+    fn references_are_not_compared_with_each_other() {
+        // 仕分け元 0 と参照 0 は距離 4、参照 0 と参照 1 も距離 4、仕分け元 0 と参照 1 は距離 8
+        let c = [plain(0, 0b1111_1111), refc(0, 0b1111_0000, (100, 100)), refc(1, 0, (100, 100))];
+        let g = group(&c, 4, never);
+        assert_eq!(g.len(), 1);
+        assert_eq!(ids(&g[0]), [MemberId::Source(0), MemberId::Reference(0)], "参照 1 は参照 0 を介してつながらない");
+    }
+
+    #[test]
+    fn evidence_and_marks_include_references() {
+        let c = [plain(0, 0), refc(0, 0, (4000, 3000))];
+        let g = group(&c, 6, never);
+        let reference = g[0].members.iter().find(|m| m.id == MemberId::Reference(0)).unwrap();
+        assert!(reference.largest_resolution, "解像度が最大の印は振り分け先の画像にも付く");
+        assert_eq!(reference.similarity, 100);
     }
 
     #[test]

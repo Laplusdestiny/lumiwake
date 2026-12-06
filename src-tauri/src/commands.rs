@@ -8,7 +8,7 @@ use crate::fileops::{
     self, Action, ConflictChoice, DeletionReason, FinalizeReport, HistoryKind, PendingDeletion, Session, Status,
 };
 use crate::scanner::{self, ScanOptions};
-use crate::similar::group::Candidate;
+use crate::similar::group::{Candidate, MemberId};
 use crate::similar::scan::{ScanJob, ScanStatus};
 use crate::similar::{self, MAX_DISTANCE_LIMIT};
 use crate::state::{location, AppState, SessionState};
@@ -602,12 +602,12 @@ pub async fn similar_groups(state: State<'_, AppState>, max_distance: u32) -> Cm
             .filter(|(_, item)| item.status.is_open())
             .filter_map(|(index, item)| {
                 let print = state.similar.get(&item.path)?;
-                Some(Candidate { index, path: item.path.clone(), print })
+                Some(Candidate { id: MemberId::Source(index), path: item.path.clone(), print })
             })
             .collect();
         (s.generation, s.session.current(), candidates)
     };
-    let by_index = |index: usize| candidates.iter().find(|c| c.index == index);
+    let by_index = |index: usize| candidates.iter().find(|c| c.id == MemberId::Source(index));
     // 一度読み比べた組は覚えておく（閾値を動かすたび・操作のたびに読み直さない）
     let same_bytes = |a: &Path, b: &Path| state.similar.exact(a, b, || similar::group::same_bytes(a, b));
     let groups = similar::group::group(&candidates, max_distance.min(MAX_DISTANCE_LIMIT), same_bytes)
@@ -617,9 +617,10 @@ pub async fn similar_groups(state: State<'_, AppState>, max_distance: u32) -> Cm
                 .members
                 .iter()
                 .filter_map(|m| {
-                    let c = by_index(m.index)?;
+                    let MemberId::Source(index) = m.id else { return None };
+                    let c = by_index(index)?;
                     Some(SimilarMember {
-                        index: m.index,
+                        index,
                         name: fileops::file_name(&c.path),
                         width: c.print.width,
                         height: c.print.height,
@@ -627,7 +628,7 @@ pub async fn similar_groups(state: State<'_, AppState>, max_distance: u32) -> Cm
                         similarity: m.similarity,
                         largest_resolution: m.largest_resolution,
                         largest_size: m.largest_size,
-                        current: current == Some(m.index),
+                        current: current == Some(index),
                     })
                 })
                 .collect(),
