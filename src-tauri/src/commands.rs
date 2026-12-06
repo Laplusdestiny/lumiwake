@@ -858,7 +858,7 @@ mod tests {
         }
 
         fn target(&self, key: &str, rel: &str) -> Target {
-            Target { key: key.into(), name: String::new(), path: self.path(rel) }
+            Target { key: key.into(), name: String::new(), path: self.path(rel), similar: false }
         }
 
         fn start(&self) -> SessionView {
