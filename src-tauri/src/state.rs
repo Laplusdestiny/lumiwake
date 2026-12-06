@@ -3,6 +3,7 @@
 use crate::config::{self, Config};
 use crate::decoder::{make_preview, DecodeLimit, PrefetchJob, Prefetcher, PreviewCache, Registry, ThumbCache};
 use crate::fileops::{Session, Status};
+use crate::similar::references::Reference;
 use crate::similar::scan::SimilarScan;
 use crate::similar::store::{self, PrintStore};
 use std::collections::HashMap;
@@ -48,6 +49,8 @@ pub struct AppState {
     pub similar: Arc<SimilarScan>,
     /// 保存した類似判定の結果（アプリを終了しても残る）
     pub prints: Arc<PrintStore>,
+    /// 類似画像の確認で比べる振り分け先の画像（判定を始めるたびに集め直す）
+    references: Mutex<ReferenceSet>,
     prefetcher: Prefetcher,
     /// true のときだけウィンドウを閉じてよい（削除予定の確認を済ませた）
     pub allow_exit: AtomicBool,
@@ -87,6 +90,7 @@ impl AppState {
                 }
             }))),
             prints,
+            references: Mutex::new(ReferenceSet::default()),
             prefetcher,
             allow_exit: AtomicBool::new(false),
             next_generation: AtomicU64::new(1),
@@ -99,6 +103,10 @@ impl AppState {
 
     pub fn session(&self) -> MutexGuard<'_, Option<SessionState>> {
         self.session.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn references(&self) -> MutexGuard<'_, ReferenceSet> {
+        self.references.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn retired(&self) -> MutexGuard<'_, Vec<Session>> {
@@ -161,6 +169,15 @@ impl AppState {
             .collect();
         self.prefetcher.schedule(jobs);
     }
+}
+
+/// 類似画像の確認で比べる振り分け先の画像。画面は「世代＋参照番号（`items` の位置）」で指す
+#[derive(Debug, Default)]
+pub struct ReferenceSet {
+    pub generation: u64,
+    /// 集め直すたびに変わる番号。同じ世代でも参照番号が別の画像を指しうるので、画面は画像の URL に付けて読み直す
+    pub epoch: u64,
+    pub items: Vec<Reference>,
 }
 
 /// 移動した画像（元の場所と移動先の組）

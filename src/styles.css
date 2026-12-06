@@ -1115,6 +1115,19 @@ body.resizing * {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.path-cell .mono {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.target-similar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+  color: var(--muted);
+  cursor: pointer;
+}
 .row-actions {
   display: flex;
   gap: 4px;
@@ -1504,6 +1517,26 @@ body.resizing * {
 .similar-tile.is-selected {
   border-color: var(--accent);
   background: var(--surface);
+}
+/* 振り分け先の画像（比べるために見せるだけ。削除しない） */
+.similar-tile.is-reference {
+  border-style: dashed;
+  border-color: var(--border-strong);
+}
+.similar-tile.is-reference.is-selected {
+  border-color: var(--accent);
+}
+.similar-reference {
+  align-self: flex-start;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border-strong);
+  color: var(--ok);
+  font-size: 11px;
 }
 .similar-thumb {
   aspect-ratio: 4 / 3;

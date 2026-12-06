@@ -189,6 +189,9 @@ pub struct Target {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub name: String,
     pub path: PathBuf,
+    /// 類似画像の確認で、この振り分け先の画像（サブフォルダを含む）とも比べる。比べるだけで削除はしない
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub similar: bool,
 }
 
 impl Target {
@@ -495,7 +498,7 @@ mod tests {
     use super::*;
 
     fn target(key: &str, name: &str, path: &Path) -> Target {
-        Target { key: key.into(), name: name.into(), path: path.to_path_buf() }
+        Target { key: key.into(), name: name.into(), path: path.to_path_buf(), similar: false }
     }
 
     #[test]
@@ -613,6 +616,16 @@ mod tests {
     fn syntax_errors_are_reported() {
         assert!(matches!(parse("[general\n", Path::new("x")), Err(ConfigError::Parse { .. })));
         assert!(matches!(parse("[general]\non_exit = \"never\"", Path::new("x")), Err(ConfigError::Parse { .. })));
+    }
+
+    #[test]
+    fn target_similar_defaults_to_false_and_is_written_only_when_true() {
+        let c = parse("[[targets]]\nkey = \"1\"\npath = \"/a\"\n", Path::new("x")).unwrap();
+        assert!(!c.targets[0].similar, "書いていなければ含めない");
+        assert!(!to_toml(&c).contains("\nsimilar ="), "false は書き出さない");
+        let c = parse("[[targets]]\nkey = \"1\"\npath = \"/a\"\nsimilar = true\n", Path::new("x")).unwrap();
+        assert!(c.targets[0].similar);
+        assert!(to_toml(&c).contains("\nsimilar = true"));
     }
 
     #[test]

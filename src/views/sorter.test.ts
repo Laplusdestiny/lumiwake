@@ -108,9 +108,9 @@ describe("renderSorter", () => {
   it("パスを隠しても、同じ名前の振り分け先はパスを出す", () => {
     const cfg = makeConfig({ show_paths: false, delete_folder: "/home/u/ごみ" });
     cfg.config.targets = [
-      { key: "1", name: "", path: "/a/2026" },
-      { key: "Ctrl+2", name: "", path: "/b/2026" },
-      { key: "3", name: "", path: "/c/その他" },
+      { key: "1", name: "", path: "/a/2026", similar: false },
+      { key: "Ctrl+2", name: "", path: "/b/2026", similar: false },
+      { key: "3", name: "", path: "/c/その他", similar: false },
     ];
     store.config = cfg;
     renderSorter(root);

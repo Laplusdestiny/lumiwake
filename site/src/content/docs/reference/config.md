@@ -47,6 +47,7 @@ keep_only = "Ctrl+Shift+K"               # 類似画像の確認で「これだ�
 key = "1"
 name = "風景"          # 省略するとフォルダ名
 path = "/home/me/Pictures/整理済み/風景"
+similar = true         # 類似画像の確認で、このフォルダの画像（サブフォルダを含む）とも比べる（省略すると比べない）
 ```
 
 ### 並び順（`sort_order`）

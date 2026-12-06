@@ -18,6 +18,8 @@ export interface Target {
   key: string;
   name: string;
   path: string;
+  /** 類似画像の確認で、この振り分け先の画像（サブフォルダを含む）とも比べる */
+  similar: boolean;
 }
 
 /** TOML の設定そのもの（キー名は TOML と同じ snake_case） */
@@ -153,8 +155,18 @@ export interface SimilarStatus {
   failed: number;
 }
 
+/** 振り分け先の画像（比べるために見せるだけで、削除しない） */
+export interface SimilarReference {
+  /** 参照番号（画像の要求と「これだけ残す」に使う） */
+  id: number;
+  /** 印に出す文字（「風景」「風景／2025」） */
+  label: string;
+}
+
 export interface SimilarMember {
-  index: number;
+  /** 仕分け元の画像の番号。振り分け先の画像は null */
+  index: number | null;
+  reference: SimilarReference | null;
   name: string;
   width: number;
   height: number;
@@ -178,6 +190,8 @@ export interface SimilarGroup {
 
 export interface SimilarGroups {
   generation: number;
+  /** 振り分け先の画像を集め直した回の番号。振り分け先の画像の URL に付けて、古い画像を表示しないようにする */
+  referenceEpoch: number;
   groups: SimilarGroup[];
 }
 
@@ -243,6 +257,8 @@ export const api = {
   similarStatus: () => invoke<SimilarStatus>("similar_status"),
   similarGroups: (maxDistance: number) => invoke<SimilarGroups>("similar_groups", { maxDistance }),
   deleteSimilar: (generation: number, index: number) => invoke<ActionResult>("delete_similar", { generation, index }),
+  keepReference: (generation: number, reference: number, others: number[]) =>
+    invoke<KeepOnlyResult>("keep_reference", { generation, reference, others }),
   keepOnly: (generation: number, keep: number, others: number[]) =>
     invoke<KeepOnlyResult>("keep_only", { generation, keep, others }),
   imageInfo: (generation: number, index: number) => invoke<ImageInfo>("image_info", { generation, index }),

@@ -47,6 +47,7 @@ keep_only = "Ctrl+Shift+K"                 # "keep only this" in the similar-ima
 key = "1"
 name = "Landscape"   # defaults to the folder name
 path = "/home/me/Pictures/Sorted/Landscape"
+similar = true       # also compare with the images in this folder (and its subfolders) in similar-image checks (off when omitted)
 ```
 
 ### Image order (`sort_order`)

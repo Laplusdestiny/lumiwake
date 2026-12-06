@@ -15,14 +15,44 @@ const THRESHOLD_KEY = "lumiwake.similarThreshold";
 /** 判定中に進み具合を見に行く間隔（ms） */
 const POLL_MS = 300;
 
-type Filter = "all" | "exact" | "names" | "resolution";
+type Filter = "all" | "exact" | "names" | "resolution" | "targets";
 
 const FILTERS: { value: Filter; label: string; test: (g: SimilarGroup) => boolean }[] = [
   { value: "all", label: "すべて", test: () => true },
   { value: "exact", label: "完全一致", test: (g) => g.exact },
   { value: "names", label: "名前が似ている", test: (g) => g.similarNames },
   { value: "resolution", label: "解像度が同じ", test: (g) => g.sameResolution },
+  { value: "targets", label: "振り分け先にあり", test: (g) => g.members.some((m) => m.reference) },
 ];
+
+const NO_DELETE_REFERENCE = "振り分け先の画像は削除できません（比べるために表示しています）";
+const NO_OPEN_REFERENCE = "振り分け先の画像は仕分け画面では開けません";
+const NOTHING_TO_DELETE = "残す画像のほかに、仕分け元の画像がありません";
+
+/**
+ * 画面で扱う画像の番号。仕分け元の画像はその番号、振り分け先の画像（参照画像）は -(参照番号+1)。
+ * 選択・タイル・比較表示はこの番号で扱い、負なら振り分け先の画像
+ */
+function memberId(m: SimilarMember): number {
+  return m.index ?? -(m.reference!.id + 1);
+}
+
+/** 振り分け先の画像の印（「風景 にある」） */
+function referenceHtml(m: SimilarMember): string {
+  return m.reference ? `<span class="similar-reference">${esc(m.reference.label)} にある</span>` : "";
+}
+
+/**
+ * 一覧のサムネイル・比較表示の画像の URL。振り分け先の画像は集め直すたびに参照番号が別の画像を指しうるので、
+ * 集め直した回の番号を付けて、古い画像を表示しないようにする
+ */
+function imageUrl(m: SimilarMember, generation: number, large: boolean): string {
+  if (m.reference) {
+    const epoch = store.similar!.referenceEpoch;
+    return lumiUrl(`${large ? "refpreview" : "ref"}/${generation}/${m.reference.id}?v=${epoch}`);
+  }
+  return lumiUrl(`${large ? "preview" : "grid"}/${generation}/${m.index}`);
+}
 
 /** 保存値などを閾値にする。数値でなければ既定値、範囲外は端に丸める */
 export function clampThreshold(v: unknown): number {
@@ -83,7 +113,7 @@ function visible(): SimilarGroup[] {
 function position(index: number | null): { group: number; member: number } | null {
   const groups = visible();
   for (let g = 0; g < groups.length; g++) {
-    const m = groups[g].members.findIndex((x) => x.index === index);
+    const m = groups[g].members.findIndex((x) => memberId(x) === index);
     if (m >= 0) return { group: g, member: m };
   }
   return null;
@@ -102,7 +132,7 @@ function reselect(was: { group: number; member: number } | null): void {
     return;
   }
   const g = groups[Math.min(was?.group ?? 0, groups.length - 1)];
-  selected = g.members[Math.min(was?.member ?? 0, g.members.length - 1)].index;
+  selected = memberId(g.members[Math.min(was?.member ?? 0, g.members.length - 1)]);
 }
 
 /** 同名ファイルの確認中など、開けない状態か */
@@ -122,7 +152,7 @@ export function openSimilar(): Promise<void> {
       const list = await api.similarGroups(threshold);
       // 取得中に設定画面へ移ったり、同名ファイルの確認が始まったりしたら開かない
       if (cannotOpen()) return;
-      store.similar = { generation: list.generation, status, groups: list.groups };
+      store.similar = { generation: list.generation, referenceEpoch: list.referenceEpoch, status, groups: list.groups };
     } catch (e) {
       toast(errorText(e), "error");
       return;
@@ -130,7 +160,8 @@ export function openSimilar(): Promise<void> {
     filter = "all";
     built = null;
     compare = null;
-    selected = store.similar.groups.flatMap((g) => g.members).find((m) => m.current)?.index ?? null;
+    const current = store.similar.groups.flatMap((g) => g.members).find((m) => m.current);
+    selected = current ? memberId(current) : null;
     reselect(null);
     revealSelection = true;
     store.screen = "similar";
@@ -159,6 +190,7 @@ async function refresh(): Promise<void> {
     const list = await api.similarGroups(threshold);
     if (!store.similar) return;
     store.similar.generation = list.generation;
+    store.similar.referenceEpoch = list.referenceEpoch;
     // 中身が同じなら元の配列のままにして、描き直さない（判定中は 0.3 秒ごとに取り直すため）
     if (JSON.stringify(list.groups) !== JSON.stringify(store.similar.groups)) store.similar.groups = list.groups;
   } catch (e) {
@@ -261,14 +293,23 @@ function metaText(m: SimilarMember): string {
 function tileHtml(m: SimilarMember, generation: number): string {
   const k = store.config!.config.keys;
   const marks = marksHtml(m);
-  return `<div class="similar-tile" data-action="similar-select" data-index="${m.index}" role="option" aria-selected="false" title="${esc(m.name)}">
-      <span class="similar-thumb"><img src="${lumiUrl(`grid/${generation}/${m.index}`)}" alt="" loading="lazy" decoding="async"></span>
+  const id = memberId(m);
+  // 振り分け先の画像は削除しないので、削除ボタンを出さない
+  const del = m.reference
+    ? ""
+    : `<button class="btn btn-sm" data-action="similar-delete" data-index="${id}" title="この画像を削除予定にする（${esc(displayCombo(k.delete))}）">削除</button>`;
+  const keepTitle = m.reference
+    ? "この画像（振り分け先にある）を残し、グループの仕分け元の画像を削除予定にする"
+    : "この画像を残し、グループのほかの仕分け元の画像を削除予定にする";
+  return `<div class="similar-tile${m.reference ? " is-reference" : ""}" data-action="similar-select" data-index="${id}" role="option" aria-selected="false" title="${esc(m.name)}">
+      <span class="similar-thumb"><img src="${imageUrl(m, generation, false)}" alt="" loading="lazy" decoding="async"></span>
       <span class="similar-name">${esc(m.name)}</span>
+      ${referenceHtml(m)}
       <span class="similar-meta">${esc(metaText(m))}</span>
       <span class="similar-marks">${marks}</span>
       <span class="similar-actions">
-        <button class="btn btn-sm" data-action="similar-delete" data-index="${m.index}" title="この画像を削除予定にする（${esc(displayCombo(k.delete))}）">削除</button>
-        <button class="btn btn-sm" data-action="similar-keep" data-index="${m.index}" title="この画像を残し、グループの残りを削除予定にする（${esc(displayCombo(k.keep_only))}）">これだけ残す</button>
+        ${del}
+        <button class="btn btn-sm" data-action="similar-keep" data-index="${id}" title="${keepTitle}（${esc(displayCombo(k.keep_only))}）">これだけ残す</button>
       </span>
     </div>`;
 }
@@ -294,7 +335,7 @@ function buildGroups(root: HTMLElement): void {
             <span class="similar-group-title">グループ ${i + 1}・${g.members.length} 枚</span>
             ${badgesHtml(g)}
             <div class="grow"></div>
-            <button class="btn btn-sm" data-action="similar-compare" data-index="${g.members[0].index}" title="このグループの画像を大きく並べて見比べる（Space）">拡大して比較</button>
+            <button class="btn btn-sm" data-action="similar-compare" data-index="${memberId(g.members[0])}" title="このグループの画像を大きく並べて見比べる（Space）">拡大して比較</button>
           </header>
           <div class="similar-tiles">${g.members.map((m) => tileHtml(m, sim.generation)).join("")}</div>
         </section>`,
@@ -383,7 +424,7 @@ function renderCompare(): void {
   const groups = visible();
   const members = groups[pos.group].members;
   // 別のグループへ移ったら全体表示に戻す（同じグループの中では、同じ場所を見比べられるよう保つ）
-  const ids = members.map((m) => m.index);
+  const ids = members.map(memberId);
   if (builtCompare && !builtCompare.members.some((i) => ids.includes(i))) zoom = NO_ZOOM;
 
   const [start, end] = compare === "flip" ? [pos.member, pos.member + 1] : compareWindow(members.length, pos.member);
@@ -393,10 +434,11 @@ function renderCompare(): void {
     const panes = slot("compare-panes");
     panes.innerHTML = shown
       .map(
-        (m) => `<figure class="compare-pane" data-action="similar-select" data-index="${m.index}">
-          <div class="compare-stage"><img src="${lumiUrl(`preview/${sim.generation}/${m.index}`)}" alt="" draggable="false" decoding="async"></div>
+        (m) => `<figure class="compare-pane${m.reference ? " is-reference" : ""}" data-action="similar-select" data-index="${memberId(m)}">
+          <div class="compare-stage"><img src="${imageUrl(m, sim.generation, true)}" alt="" draggable="false" decoding="async"></div>
           <figcaption>
             <span class="similar-name">${esc(m.name)}</span>
+            ${referenceHtml(m)}
             <span class="similar-meta">${esc(metaText(m))}</span>
             <span class="similar-marks">${marksHtml(m)}</span>
           </figcaption>
@@ -489,7 +531,7 @@ function focusList(): void {
 
 function memberOf(index: number | null): { group: SimilarGroup; member: SimilarMember } | null {
   for (const group of store.similar?.groups ?? []) {
-    const member = group.members.find((m) => m.index === index);
+    const member = group.members.find((m) => memberId(m) === index);
     if (member) return { group, member };
   }
   return null;
@@ -534,21 +576,39 @@ function deleteOne(index: number | null): void {
   const hit = memberOf(index);
   if (!hit) return;
   const { member } = hit;
-  runOp([member.index], async (generation) => {
-    const r = await api.deleteSimilar(generation, member.index);
+  const source = member.index;
+  if (source == null) {
+    toast(NO_DELETE_REFERENCE);
+    return;
+  }
+  runOp([source], async (generation) => {
+    const r = await api.deleteSimilar(generation, source);
     actions.setSession(r.view);
     toast(`削除予定にしました: ${member.name}`);
   });
 }
 
-/** 画像 1 枚を残し、いま表示している同じグループの残りを削除予定にする */
+/**
+ * 画像 1 枚を残し、いま表示している同じグループのほかの仕分け元の画像を削除予定にする
+ * （振り分け先の画像は削除しない。振り分け先の画像を残すときは、グループの仕分け元の画像をすべて削除予定にする）
+ */
 function keepOnly(index: number | null): void {
   const hit = memberOf(index);
   if (!hit) return;
-  const keep = hit.member.index;
-  const others = hit.group.members.map((m) => m.index).filter((i) => i !== keep);
-  runOp([keep, ...others], async (generation) => {
-    const r = await api.keepOnly(generation, keep, others);
+  const keep = hit.member;
+  const others = hit.group.members
+    .filter((m) => m !== keep)
+    .map((m) => m.index)
+    .filter((i): i is number => i != null);
+  if (others.length === 0) {
+    toast(NOTHING_TO_DELETE);
+    return;
+  }
+  runOp([memberId(keep), ...others], async (generation) => {
+    const r =
+      keep.index == null
+        ? await api.keepReference(generation, keep.reference!.id, others)
+        : await api.keepOnly(generation, keep.index, others);
     actions.setSession(r.view);
     if (r.error) toast(`${r.deleted} 枚を削除予定にしましたが、途中で失敗しました: ${r.error}`, "error");
     else toast(`${r.deleted} 枚を削除予定にしました（取り消しで 1 枚ずつ戻せます）`);
@@ -562,6 +622,10 @@ function undo(): void {
 
 function openItem(index: number | null): void {
   if (index == null || !memberOf(index)) return;
+  if (index < 0) {
+    toast(NO_OPEN_REFERENCE);
+    return;
+  }
   closeSimilar();
   void actions.jumpTo(index);
 }
@@ -580,7 +644,7 @@ function moveSelection(combo: string): boolean {
   if (combo === "Home") [group, member] = [0, 0];
   if (combo === "End") [group, member] = [lastGroup, 0];
   const g = groups[Math.min(lastGroup, Math.max(0, group))];
-  selected = g.members[Math.min(g.members.length - 1, Math.max(0, member))].index;
+  selected = memberId(g.members[Math.min(g.members.length - 1, Math.max(0, member))]);
   revealSelection = true;
   renderCompare();
   updateSelection();

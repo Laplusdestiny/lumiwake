@@ -19,6 +19,7 @@ const api = vi.hoisted(() => ({
   similarGroups: vi.fn(),
   deleteSimilar: vi.fn(),
   keepOnly: vi.fn(),
+  keepReference: vi.fn(),
 }));
 const toast = vi.hoisted(() => vi.fn());
 vi.mock("../actions", () => actions);
@@ -26,7 +27,13 @@ vi.mock("../api", async (orig) => ({ ...(await orig<typeof import("../api")>()),
 vi.mock("../toast", () => ({ toast }));
 
 import type { SimilarGroups, SimilarStatus } from "../api";
-import { makeConfig, makeSession, makeSimilarGroups, makeSimilarStatus } from "../test/fixtures";
+import {
+  makeConfig,
+  makeSession,
+  makeSimilarGroups,
+  makeSimilarGroupsWithTargets,
+  makeSimilarStatus,
+} from "../test/fixtures";
 
 type Similar = typeof import("./similar");
 type Store = typeof import("../store")["store"];
@@ -75,7 +82,7 @@ function without(...gone: number[]): SimilarGroups {
   return {
     ...all,
     groups: all.groups
-      .map((g) => ({ ...g, members: g.members.filter((m) => !gone.includes(m.index)) }))
+      .map((g) => ({ ...g, members: g.members.filter((m) => !gone.includes(m.index ?? NaN)) }))
       .filter((g) => g.members.length > 1),
   };
 }
@@ -517,6 +524,91 @@ describe("スクロール位置", () => {
     v.handleSimilarAction("similar-select", tile(5)!);
     expect(selected()).toBe(5);
     expect(scrolled).not.toHaveBeenCalled();
+  });
+});
+
+describe("振り分け先の画像", () => {
+  /** 振り分け先の画像（参照番号 id）のタイル。画面では -(id+1) の番号で扱う */
+  const refTile = (id: number) => tile(-(id + 1));
+
+  it("振り分け先の画像に印を付け、削除ボタンを出さない", async () => {
+    await open(makeSimilarGroupsWithTargets());
+    expect(shown()).toEqual([
+      [3, 4, -1],
+      [6, -2],
+    ]);
+    expect(refTile(0)!.classList.contains("is-reference")).toBe(true);
+    expect(clean(refTile(0))).toContain("風景 にある");
+    expect(clean(refTile(1))).toContain("風景／2025 にある");
+    expect(refTile(0)!.querySelector("img")!.getAttribute("src")).toContain("ref/1/0?v=3");
+    expect(refTile(0)!.querySelector('[data-action="similar-delete"]')).toBeNull();
+    expect(refTile(0)!.querySelector('[data-action="similar-keep"]')).not.toBeNull();
+    expect(tile(3)!.querySelector('[data-action="similar-delete"]')).not.toBeNull();
+  });
+
+  it("振り分け先の画像は削除せずに知らせる", async () => {
+    await open(makeSimilarGroupsWithTargets());
+    v.handleSimilarAction("similar-select", refTile(0)!);
+    key("Delete");
+    await new Promise((r) => setTimeout(r, 0));
+    expect(api.deleteSimilar).not.toHaveBeenCalled();
+    expect(toast).toHaveBeenCalledWith("振り分け先の画像は削除できません（比べるために表示しています）");
+  });
+
+  it("振り分け先の画像を残すと、仕分け元の画像をすべて削除予定にする", async () => {
+    await open(makeSimilarGroupsWithTargets());
+    api.keepReference.mockResolvedValue({ view: makeSession(), deleted: 2, error: null });
+    v.handleSimilarAction("similar-keep", refTile(0)!.querySelector<HTMLElement>('[data-action="similar-keep"]')!);
+    await vi.waitFor(() => expect(api.keepReference).toHaveBeenCalledWith(1, 0, [3, 4]));
+    expect(api.keepOnly).not.toHaveBeenCalled();
+  });
+
+  it("仕分け元の画像を残しても、振り分け先の画像には触れない", async () => {
+    await open(makeSimilarGroupsWithTargets());
+    api.keepOnly.mockResolvedValue({ view: makeSession(), deleted: 1, error: null });
+    v.handleSimilarAction("similar-keep", tile(3)!.querySelector<HTMLElement>('[data-action="similar-keep"]')!);
+    await vi.waitFor(() => expect(api.keepOnly).toHaveBeenCalledWith(1, 3, [4]));
+  });
+
+  it("残す画像のほかに仕分け元の画像がなければ何もしない", async () => {
+    await open(makeSimilarGroupsWithTargets());
+    v.handleSimilarAction("similar-keep", tile(6)!.querySelector<HTMLElement>('[data-action="similar-keep"]')!);
+    await new Promise((r) => setTimeout(r, 0));
+    expect(api.keepOnly).not.toHaveBeenCalled();
+    expect(api.keepReference).not.toHaveBeenCalled();
+    expect(toast).toHaveBeenCalledWith("残す画像のほかに、仕分け元の画像がありません");
+  });
+
+  it("振り分け先の画像は 1 枚表示で開けない", async () => {
+    await open(makeSimilarGroupsWithTargets());
+    v.handleSimilarAction("similar-select", refTile(1)!);
+    key("Enter");
+    expect(actions.jumpTo).not.toHaveBeenCalled();
+    expect(toast).toHaveBeenCalledWith("振り分け先の画像は仕分け画面では開けません");
+    expect(store.screen).toBe("similar");
+  });
+
+  it("「振り分け先にあり」で、振り分け先の画像を含むグループだけに絞り込む", async () => {
+    const groups = makeSimilarGroupsWithTargets();
+    groups.groups.push(makeSimilarGroups().groups[1]);
+    await open(groups);
+    expect(shown()).toHaveLength(3);
+    filterSelect().value = "targets";
+    v.handleSimilarInput(filterSelect());
+    expect(shown()).toEqual([
+      [3, 4, -1],
+      [6, -2],
+    ]);
+    expect([...filterSelect().options].map((o) => o.textContent)).toContain("振り分け先にあり");
+  });
+
+  it("比較表示に振り分け先の画像も並べる", async () => {
+    await open(makeSimilarGroupsWithTargets());
+    key("Space");
+    const panes = [...root.querySelectorAll<HTMLElement>(".compare-pane")];
+    expect(panes.map((p) => Number(p.dataset.index))).toEqual([3, 4, -1]);
+    expect(panes[2].querySelector("img")!.getAttribute("src")).toContain("refpreview/1/0?v=3");
+    expect(clean(panes[2])).toContain("風景 にある");
   });
 });
 

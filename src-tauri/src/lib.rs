@@ -69,6 +69,7 @@ pub fn run() {
             commands::finalize_and_exit,
             commands::exit_app,
             commands::save_similar_cache,
+            commands::keep_reference,
         ])
         .run(tauri::generate_context!())
         .expect("Lumiwake の起動に失敗しました");

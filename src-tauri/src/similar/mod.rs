@@ -7,6 +7,7 @@ use store::PrintStore;
 pub mod group;
 pub mod hash;
 pub mod names;
+pub mod references;
 pub mod scan;
 pub mod store;
 
