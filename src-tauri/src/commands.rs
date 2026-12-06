@@ -570,6 +570,8 @@ pub struct SimilarGroup {
 #[serde(rename_all = "camelCase")]
 pub struct SimilarGroups {
     generation: u64,
+    /// 振り分け先の画像を集め直した回の番号（画像の URL に付ける）
+    reference_epoch: u64,
     groups: Vec<SimilarGroup>,
 }
 
@@ -608,7 +610,9 @@ pub async fn start_similar_scan(state: State<'_, AppState>) -> CmdResult<ScanSta
     jobs.extend(refs.iter().map(|r| ScanJob { key: r.path.clone(), path: r.path.clone() }));
     // 集めている間に仕分け元を読み直していたら、古い一覧は使わない
     if state.session().as_ref().is_some_and(|s| s.generation == generation) {
-        *state.references() = ReferenceSet { generation, items: refs };
+        let mut set = state.references();
+        let epoch = set.epoch + 1;
+        *set = ReferenceSet { generation, epoch, items: refs };
     }
     let workers = similar::scan_workers(std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2));
     let (registry, prints) = (state.registry.clone(), state.prints.clone());
@@ -643,7 +647,7 @@ pub async fn similar_groups(state: State<'_, AppState>, max_distance: u32) -> Cm
         (s.generation, s.session.current(), candidates)
     };
     // 振り分け先の画像（今の世代で集めたものだけ）
-    let labels: Vec<String> = {
+    let (labels, reference_epoch): (Vec<String>, u64) = {
         let refs = state.references();
         if refs.generation == generation {
             for (id, r) in refs.items.iter().enumerate() {
@@ -651,9 +655,9 @@ pub async fn similar_groups(state: State<'_, AppState>, max_distance: u32) -> Cm
                     candidates.push(Candidate { id: MemberId::Reference(id), path: r.path.clone(), print });
                 }
             }
-            refs.items.iter().map(|r| r.label.clone()).collect()
+            (refs.items.iter().map(|r| r.label.clone()).collect(), refs.epoch)
         } else {
-            Vec::new()
+            (Vec::new(), refs.epoch)
         }
     };
     let by_id = |id: MemberId| candidates.iter().find(|c| c.id == id);
@@ -691,7 +695,7 @@ pub async fn similar_groups(state: State<'_, AppState>, max_distance: u32) -> Cm
             similar_names: g.similar_names,
         })
         .collect();
-    Ok(SimilarGroups { generation, groups })
+    Ok(SimilarGroups { generation, reference_epoch, groups })
 }
 
 /// 画面が持っている画像の番号が今のものか（並び順を変えると番号が変わる）
@@ -1577,6 +1581,20 @@ mod tests {
         f.set_similar("a", false);
         f.scan();
         assert!(reference_groups(&f).is_empty());
+    }
+
+    #[test]
+    fn reference_epoch_changes_every_time_references_are_collected() {
+        // 参照番号は集め直すたびに別の画像を指しうるので、画面は epoch を画像の URL に付けて読み直す
+        let f = Fixture::new();
+        f.set_similar("a", true);
+        f.put_kept_copy("a/kept.png");
+        f.start_with_duplicates();
+        f.scan();
+        let first = groups_at(&f, crate::similar::DEFAULT_MAX_DISTANCE).unwrap().reference_epoch;
+        f.scan();
+        let second = groups_at(&f, crate::similar::DEFAULT_MAX_DISTANCE).unwrap().reference_epoch;
+        assert_ne!(first, second);
     }
 
     #[test]

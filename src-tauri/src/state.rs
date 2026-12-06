@@ -175,6 +175,8 @@ impl AppState {
 #[derive(Debug, Default)]
 pub struct ReferenceSet {
     pub generation: u64,
+    /// 集め直すたびに変わる番号。同じ世代でも参照番号が別の画像を指しうるので、画面は画像の URL に付けて読み直す
+    pub epoch: u64,
     pub items: Vec<Reference>,
 }
 

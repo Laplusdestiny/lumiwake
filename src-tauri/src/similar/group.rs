@@ -77,11 +77,10 @@ pub fn group(candidates: &[Candidate], max_distance: u32, same_bytes: impl Fn(&P
     // 総当たりで比べ、近い組をつなぐ。あわせて各画像の「最も近い相手」との距離を覚える
     let mut parent: Vec<usize> = (0..n).collect();
     let mut nearest = vec![u32::MAX; n];
-    for i in 0..n {
+    // 仕分け元の画像が先に並ぶので、外側は仕分け元だけを回す（振り分け先の画像どうしの組はループもしない）
+    let sources = sorted.partition_point(|c| !c.id.is_reference());
+    for i in 0..sources {
         for j in i + 1..n {
-            if sorted[i].id.is_reference() && sorted[j].id.is_reference() {
-                continue;
-            }
             let d = distance(sorted[i].print.hash, sorted[j].print.hash);
             if d <= max_distance {
                 nearest[i] = nearest[i].min(d);
@@ -228,6 +227,16 @@ mod tests {
         let g = group(&c, 6, never);
         assert_eq!(g.len(), 1);
         assert_eq!(ids(&g[0]), [MemberId::Source(0), MemberId::Reference(0)]);
+    }
+
+    #[test]
+    fn many_references_do_not_slow_grouping_down() {
+        // 振り分け先の画像どうしは組にもしない（ループも回さない）ので、枚数が多くてもすぐ終わる
+        let mut c: Vec<Candidate> = (0..40_000).map(|i| refc(i, u64::MAX, (100, 100))).collect();
+        c.push(plain(0, 0));
+        let start = std::time::Instant::now();
+        assert!(group(&c, 6, never).is_empty());
+        assert!(start.elapsed() < std::time::Duration::from_millis(500), "{:?}", start.elapsed());
     }
 
     #[test]

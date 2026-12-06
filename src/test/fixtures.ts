@@ -102,6 +102,7 @@ function member(index: number, name: string, over: Partial<SimilarMember> = {}):
 export function makeSimilarGroups(overrides: Partial<SimilarGroups> = {}): SimilarGroups {
   return {
     generation: 1,
+    referenceEpoch: 1,
     groups: [
       {
         members: [
@@ -138,6 +139,7 @@ function refMember(id: number, name: string, label: string, over: Partial<Simila
 export function makeSimilarGroupsWithTargets(): SimilarGroups {
   return {
     generation: 1,
+    referenceEpoch: 3,
     groups: [
       {
         members: [member(3, "b.jpg", { current: true }), member(4, "b (1).jpg"), refMember(0, "b.jpg", "風景")],

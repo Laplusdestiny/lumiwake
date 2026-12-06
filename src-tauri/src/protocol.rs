@@ -264,6 +264,7 @@ mod tests {
         write_dummy(&kept, 300, 200);
         *state.references() = crate::state::ReferenceSet {
             generation: 1,
+            epoch: 1,
             items: vec![crate::similar::references::Reference { path: kept, label: "風景".into() }],
         };
         assert_eq!(size(&serve(&state, "/ref/1/0").unwrap()), (300, 200));

@@ -540,7 +540,7 @@ describe("振り分け先の画像", () => {
     expect(refTile(0)!.classList.contains("is-reference")).toBe(true);
     expect(clean(refTile(0))).toContain("風景 にある");
     expect(clean(refTile(1))).toContain("風景／2025 にある");
-    expect(refTile(0)!.querySelector("img")!.getAttribute("src")).toContain("ref/1/0");
+    expect(refTile(0)!.querySelector("img")!.getAttribute("src")).toContain("ref/1/0?v=3");
     expect(refTile(0)!.querySelector('[data-action="similar-delete"]')).toBeNull();
     expect(refTile(0)!.querySelector('[data-action="similar-keep"]')).not.toBeNull();
     expect(tile(3)!.querySelector('[data-action="similar-delete"]')).not.toBeNull();
@@ -607,7 +607,7 @@ describe("振り分け先の画像", () => {
     key("Space");
     const panes = [...root.querySelectorAll<HTMLElement>(".compare-pane")];
     expect(panes.map((p) => Number(p.dataset.index))).toEqual([3, 4, -1]);
-    expect(panes[2].querySelector("img")!.getAttribute("src")).toContain("refpreview/1/0");
+    expect(panes[2].querySelector("img")!.getAttribute("src")).toContain("refpreview/1/0?v=3");
     expect(clean(panes[2])).toContain("風景 にある");
   });
 });

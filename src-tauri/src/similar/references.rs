@@ -37,11 +37,19 @@ pub fn collect(
         let Ok(found) = scanner::scan(&opts, is_supported) else { continue };
         let root = dunce::canonicalize(&target.path).unwrap_or_else(|_| target.path.clone());
         let name = target.display_name();
-        for path in found.images {
+        let links: HashSet<&PathBuf> = found.links.iter().collect();
+        for place in &found.images {
+            // リンクは実体のパスで扱う（仕分け元の画像を指すリンクを別の画像として出すと、
+            // 「これだけ残す」で実体のファイルを削除予定にしてしまう）
+            let path = if links.contains(place) {
+                dunce::canonicalize(place).unwrap_or_else(|_| place.clone())
+            } else {
+                place.clone()
+            };
             if skip.contains(&path) || !seen.insert(path.clone()) {
                 continue;
             }
-            refs.push(Reference { label: label(&name, &root, &path), path });
+            refs.push(Reference { label: label(&name, &root, place), path });
         }
     }
     refs
@@ -116,6 +124,26 @@ mod tests {
         let refs = collect(&[target("", &a, true), target("", &inner, true)], None, &HashSet::new(), png);
         assert_eq!(refs.len(), 1);
         assert_eq!(refs[0].path, real(&inner.join("x.png")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_to_session_images_are_not_listed() {
+        // 振り分け先の中のリンクが仕分け元の画像を指していたら、同じファイルなので出さない
+        // （出すと「これだけ残す」で実体のファイルを削除予定にしてしまう）
+        let dir = tempfile::tempdir().unwrap();
+        let (src, a) = (dir.path().join("src"), dir.path().join("a"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&a).unwrap();
+        write_dummy(&src.join("1.png"), 8, 6);
+        write_dummy(&dir.path().join("elsewhere.png"), 8, 6);
+        std::os::unix::fs::symlink(src.join("1.png"), a.join("link.png")).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("elsewhere.png"), a.join("other.png")).unwrap();
+        let skip: HashSet<PathBuf> = [real(&src.join("1.png"))].into_iter().collect();
+        let refs = collect(&[target("", &a, true)], None, &skip, png);
+        let paths: Vec<_> = refs.iter().map(|r| r.path.clone()).collect();
+        assert_eq!(paths, [real(&dir.path().join("elsewhere.png"))], "ほかを指すリンクは実体のパスで出す");
+        assert_eq!(refs[0].label, "a");
     }
 
     #[test]

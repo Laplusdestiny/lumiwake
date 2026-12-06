@@ -30,6 +30,8 @@ pub struct ScanResult {
     pub unsupported: Vec<PathBuf>,
     /// 走査の途中で出会い、除外の指定（振り分け先・削除フォルダ）のために読み飛ばしたサブフォルダ
     pub excluded_dirs: Vec<PathBuf>,
+    /// `images` のうち、シンボリックリンクであるもの（実体は別の場所にある）
+    pub links: Vec<PathBuf>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -85,6 +87,9 @@ pub fn scan(opts: &ScanOptions, is_supported: impl Fn(Format) -> bool) -> Result
             }
             if let Some(format) = Format::from_path(&path) {
                 if is_supported(format) {
+                    if file_type.is_symlink() {
+                        result.links.push(path.clone());
+                    }
                     result.images.push(path);
                 } else {
                     result.unsupported.push(path);

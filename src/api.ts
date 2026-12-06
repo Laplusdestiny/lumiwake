@@ -190,6 +190,8 @@ export interface SimilarGroup {
 
 export interface SimilarGroups {
   generation: number;
+  /** 振り分け先の画像を集め直した回の番号。振り分け先の画像の URL に付けて、古い画像を表示しないようにする */
+  referenceEpoch: number;
   groups: SimilarGroup[];
 }
 

@@ -42,9 +42,15 @@ function referenceHtml(m: SimilarMember): string {
   return m.reference ? `<span class="similar-reference">${esc(m.reference.label)} にある</span>` : "";
 }
 
-/** 一覧のサムネイル・比較表示の画像の URL */
+/**
+ * 一覧のサムネイル・比較表示の画像の URL。振り分け先の画像は集め直すたびに参照番号が別の画像を指しうるので、
+ * 集め直した回の番号を付けて、古い画像を表示しないようにする
+ */
 function imageUrl(m: SimilarMember, generation: number, large: boolean): string {
-  if (m.reference) return lumiUrl(`${large ? "refpreview" : "ref"}/${generation}/${m.reference.id}`);
+  if (m.reference) {
+    const epoch = store.similar!.referenceEpoch;
+    return lumiUrl(`${large ? "refpreview" : "ref"}/${generation}/${m.reference.id}?v=${epoch}`);
+  }
   return lumiUrl(`${large ? "preview" : "grid"}/${generation}/${m.index}`);
 }
 
@@ -146,7 +152,7 @@ export function openSimilar(): Promise<void> {
       const list = await api.similarGroups(threshold);
       // 取得中に設定画面へ移ったり、同名ファイルの確認が始まったりしたら開かない
       if (cannotOpen()) return;
-      store.similar = { generation: list.generation, status, groups: list.groups };
+      store.similar = { generation: list.generation, referenceEpoch: list.referenceEpoch, status, groups: list.groups };
     } catch (e) {
       toast(errorText(e), "error");
       return;
@@ -184,6 +190,7 @@ async function refresh(): Promise<void> {
     const list = await api.similarGroups(threshold);
     if (!store.similar) return;
     store.similar.generation = list.generation;
+    store.similar.referenceEpoch = list.referenceEpoch;
     // 中身が同じなら元の配列のままにして、描き直さない（判定中は 0.3 秒ごとに取り直すため）
     if (JSON.stringify(list.groups) !== JSON.stringify(store.similar.groups)) store.similar.groups = list.groups;
   } catch (e) {
