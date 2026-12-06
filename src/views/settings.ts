@@ -108,7 +108,7 @@ async function addTarget(): Promise<void> {
   const last = draft.targets[draft.targets.length - 1]?.path;
   const dir = await pickFolder("振り分け先フォルダ", last);
   if (!dir) return;
-  draft.targets.push({ key: nextFreeKey(usedKeys()), name: "", path: dir });
+  draft.targets.push({ key: nextFreeKey(usedKeys()), name: "", path: dir, similar: false });
   changed(true);
 }
 
@@ -123,7 +123,7 @@ async function addSubfolders(): Promise<void> {
     let added = 0;
     for (const d of dirs) {
       if (existing.has(d) || d === draft.general.delete_folder) continue;
-      draft.targets.push({ key: nextFreeKey(usedKeys()), name: "", path: d });
+      draft.targets.push({ key: nextFreeKey(usedKeys()), name: "", path: d, similar: false });
       added++;
     }
     toast(added ? `${added} 個のフォルダを追加しました` : "追加できるフォルダがありませんでした");
@@ -190,6 +190,7 @@ function keysSection(d: Config): string {
         <input class="input" data-field="target-name" data-index="${i}" value="${esc(t.name)}" placeholder="${esc(baseName(t.path))}" aria-label="表示名">
         <div class="path-cell">
           <span class="mono small" title="${esc(t.path)}">${esc(shortPath(t.path, store.home)) || '<span class="danger">未指定</span>'}</span>
+          <label class="target-similar small" title="この振り分け先にある画像（サブフォルダを含む）とも比べます。振り分け先の画像は削除しません"><input type="checkbox" data-field="target-similar" data-index="${i}" ${t.similar ? "checked" : ""}> 類似画像の比較に含める</label>
         </div>
         <div class="row-actions">
           <button class="btn btn-sm" data-action="target-path" data-index="${i}">変更</button>
@@ -484,6 +485,9 @@ export function handleSettingsInput(el: HTMLInputElement | HTMLSelectElement): v
     case "target-name":
       draft.targets[Number(el.dataset.index)].name = el.value;
       return changed(false);
+    case "target-similar":
+      draft.targets[Number(el.dataset.index)].similar = el.checked;
+      return changed(true);
     case "on_exit":
       g.on_exit = el.value as Config["general"]["on_exit"];
       return changed(false);

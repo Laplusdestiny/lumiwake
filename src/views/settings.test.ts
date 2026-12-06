@@ -143,6 +143,21 @@ describe("キーの登録", () => {
 });
 
 describe("振り分け先の編集", () => {
+  it("振り分け先ごとに類似画像の比較に含めるかを切り替えられる", async () => {
+    const box = root.querySelector<HTMLInputElement>('[data-field="target-similar"][data-index="0"]')!;
+    expect(box.checked).toBe(false);
+    expect(box.closest("label")!.title).toBe(
+      "この振り分け先にある画像（サブフォルダを含む）とも比べます。振り分け先の画像は削除しません",
+    );
+    expect(box.closest("label")!.textContent).toContain("類似画像の比較に含める");
+    input("target-similar", "", true, { index: "0" });
+    expect(saveButton().disabled).toBe(false);
+    api.saveConfig.mockImplementation(async (c) => ({ ...makeConfig(), config: c }));
+    await click("save-config");
+    const saved = api.saveConfig.mock.calls[0][0];
+    expect(saved.targets.map((t: { similar: boolean }) => t.similar)).toEqual([true, false]);
+  });
+
   it("追加すると空いているキーを割り当てる", async () => {
     dialog.open.mockResolvedValueOnce("/home/u/写真/旅行").mockResolvedValueOnce(null);
     await click("target-add");
@@ -173,7 +188,7 @@ describe("振り分け先の編集", () => {
   it("フォルダの変更・並べ替え・削除", async () => {
     dialog.open.mockResolvedValue("/x/新しい");
     await click("target-path", { index: "0" });
-    expect(root.querySelector(".path-cell")!.textContent!.trim()).toBe("/x/新しい");
+    expect(root.querySelector(".path-cell .mono")!.textContent!.trim()).toBe("/x/新しい");
     await click("target-up", { index: "1" });
     expect(keys()).toEqual(["2", "1"]);
     await click("target-up", { index: "0" });

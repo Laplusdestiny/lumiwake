@@ -30,8 +30,8 @@ export function makeConfig(overrides: Partial<ConfigPayload["config"]["general"]
         keep_only: "Ctrl+Shift+K",
       },
       targets: [
-        { key: "1", name: "", path: "/home/u/写真/風景" },
-        { key: "2", name: "人物", path: "/home/u/写真/people" },
+        { key: "1", name: "", path: "/home/u/写真/風景", similar: false },
+        { key: "2", name: "人物", path: "/home/u/写真/people", similar: false },
       ],
     },
     path: "/home/u/.config/lumiwake/config.toml",

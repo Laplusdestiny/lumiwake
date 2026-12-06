@@ -18,6 +18,8 @@ export interface Target {
   key: string;
   name: string;
   path: string;
+  /** 類似画像の確認で、この振り分け先の画像（サブフォルダを含む）とも比べる */
+  similar: boolean;
 }
 
 /** TOML の設定そのもの（キー名は TOML と同じ snake_case） */

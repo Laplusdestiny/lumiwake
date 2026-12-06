@@ -1115,6 +1115,19 @@ body.resizing * {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.path-cell .mono {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.target-similar {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 2px;
+  color: var(--muted);
+  cursor: pointer;
+}
 .row-actions {
   display: flex;
   gap: 4px;
