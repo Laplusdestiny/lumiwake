@@ -43,6 +43,7 @@ describe("api", () => {
     ["finalizeAndExit", [true], "finalize_and_exit", { delete: true }],
     ["exitApp", [], "exit_app", undefined],
     ["saveSimilarCache", [], "save_similar_cache", undefined],
+    ["keepReference", [1, 0, [2]], "keep_reference", { generation: 1, reference: 0, others: [2] }],
   ] as const)("%s → %s", async (method, args, command, payload) => {
     await (api[method] as (...a: unknown[]) => Promise<unknown>)(...args);
     expect(invoke).toHaveBeenCalledTimes(1);

@@ -85,6 +85,7 @@ export function makeGridList(overrides: Partial<GridList> = {}): GridList {
 function member(index: number, name: string, over: Partial<SimilarMember> = {}): SimilarMember {
   return {
     index,
+    reference: null,
     name,
     width: 400,
     height: 300,
@@ -122,6 +123,37 @@ export function makeSimilarGroups(overrides: Partial<SimilarGroups> = {}): Simil
       },
     ],
     ...overrides,
+  };
+}
+
+/** 振り分け先の画像（参照画像）。画面では負の番号 -(id+1) で扱う */
+function refMember(id: number, name: string, label: string, over: Partial<SimilarMember> = {}): SimilarMember {
+  return member(0, name, { index: null, reference: { id, label }, ...over });
+}
+
+/**
+ * 振り分け先の画像を含む 2 グループ:
+ * 仕分け元 3・4 と「風景」の 1 枚（参照 0）、仕分け元 6 と「風景／2025」の 1 枚（参照 1）
+ */
+export function makeSimilarGroupsWithTargets(): SimilarGroups {
+  return {
+    generation: 1,
+    groups: [
+      {
+        members: [member(3, "b.jpg", { current: true }), member(4, "b (1).jpg"), refMember(0, "b.jpg", "風景")],
+        exact: false,
+        sameSize: false,
+        sameResolution: false,
+        similarNames: true,
+      },
+      {
+        members: [member(6, "c.jpg"), refMember(1, "c.jpg", "風景／2025")],
+        exact: true,
+        sameSize: true,
+        sameResolution: true,
+        similarNames: false,
+      },
+    ],
   };
 }
 
