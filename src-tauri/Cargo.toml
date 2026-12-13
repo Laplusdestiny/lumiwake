@@ -29,6 +29,10 @@ dirs = "7"
 # 振り分けた回数をローカル時刻の日付で記録する（rmcp が使っているのと同じ版。chrono は保守終了）
 jiff = { version = "1", features = ["serde"] }
 dunce = "1"
+# AI と MCP でつなぐ（lumiwake --mcp。標準入出力のサーバー）
+rmcp = { version = "3", default-features = false, features = ["server", "macros", "transport-io"] }
+schemars = "1"
+tokio = { version = "1", features = ["rt", "io-std", "macros"] }
 toml = "1"
 # 標準で使う形式だけを有効にし、配布サイズを抑える（AVIF は下の feature で追加）
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff"] }
