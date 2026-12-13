@@ -5,7 +5,8 @@ pub use super::paths::Paths;
 use crate::config::keys::{named_keys, reserved_keys, KeyCombo};
 use crate::config::{self, ActionKeys, Config, Issue, Severity, Target};
 use crate::usage::UsageLog;
-use chrono::{Days, NaiveDate};
+use jiff::civil::Date;
+use jiff::Span;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -163,11 +164,11 @@ pub fn get_config(p: &Paths) -> Result<ConfigView, String> {
 }
 
 /// 振り分け先ごとの振り分けた回数。`days` は今日を含めた直近の日数（None は全期間）
-pub fn get_usage(p: &Paths, days: Option<u32>, today: NaiveDate) -> Result<UsageView, String> {
+pub fn get_usage(p: &Paths, days: Option<u32>, today: Date) -> Result<UsageView, String> {
     let (c, _) = load(p)?;
-    let since = days.map(|d| today.checked_sub_days(Days::new(u64::from(d.max(1) - 1))).unwrap_or(NaiveDate::MIN));
+    let since = days.map(|d| today.checked_sub(Span::new().days(i64::from(d.max(1) - 1))).unwrap_or(Date::MIN));
     let mut counts = UsageLog::new(p.usage.clone()).counts(since);
-    let fmt = |d: Option<NaiveDate>| d.map(|d| d.format("%Y-%m-%d").to_string());
+    let fmt = |d: Option<Date>| d.map(|d| d.to_string());
     let targets = c
         .targets
         .iter()
@@ -189,7 +190,7 @@ pub fn get_usage(p: &Paths, days: Option<u32>, today: NaiveDate) -> Result<Usage
         .map(|(path, u)| OtherUsage { path: lossy(&path), count: u.count, last_day: fmt(u.last_day) })
         .collect();
     other_folders.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.path.cmp(&b.path)));
-    Ok(UsageView { since: fmt(since), until: today.format("%Y-%m-%d").to_string(), targets, other_folders })
+    Ok(UsageView { since: fmt(since), until: today.to_string(), targets, other_folders })
 }
 
 /// 割り当てに使えるキーの書き方・予約キー・今使われているキー
@@ -347,7 +348,7 @@ pub fn apply_keymap(p: &Paths, assignments: Vec<(TargetRef, String)>) -> Result<
 mod tests {
     use super::*;
     use crate::usage::UsageLog;
-    use chrono::NaiveDate;
+    use jiff::civil::Date;
     use tempfile::TempDir;
 
     /// 一時ディレクトリに設定ファイルと振り分け先のフォルダ a・b・c を用意する
@@ -396,8 +397,8 @@ mod tests {
         }
     }
 
-    fn day(y: i32, m: u32, d: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    fn day(y: i32, m: u32, d: u32) -> Date {
+        Date::new(y as i16, m as i8, d as i8).unwrap()
     }
 
     #[test]

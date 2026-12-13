@@ -1,7 +1,8 @@
 //! 振り分けた回数の記録。振り分け先のフォルダ（設定に書かれたパス）× 日ごとの件数を、設定ファイルとは別のファイルに保存する。
 //! AI（MCP）がキー割り当ての見直しなどに使う。
 
-use chrono::{Days, NaiveDate};
+use jiff::civil::Date;
+use jiff::{Span, ZonedDateTime};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
@@ -16,30 +17,30 @@ pub const SAVE_EVERY: usize = 20;
 pub const KEEP_DAYS: i64 = 730;
 
 /// 今日（ローカル時刻の日付）
-pub fn today() -> NaiveDate {
-    chrono::Local::now().date_naive()
+pub fn today() -> Date {
+    ZonedDateTime::now().date()
 }
 
 /// 振り分け先 1 つ分の集計
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetUsage {
     pub count: u32,
-    pub last_day: Option<NaiveDate>,
+    pub last_day: Option<Date>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct UsageFile {
     version: u32,
     /// 日付 → 振り分け先のパス → 件数
-    days: BTreeMap<NaiveDate, BTreeMap<String, u32>>,
+    days: BTreeMap<Date, BTreeMap<String, u32>>,
 }
 
 #[derive(Default)]
 struct Inner {
     loaded: bool,
-    days: BTreeMap<NaiveDate, HashMap<PathBuf, u32>>,
+    days: BTreeMap<Date, HashMap<PathBuf, u32>>,
     /// この起動中に数えた画像（元の場所 → 振り分け先・日）。取り消しのためだけに持ち、保存しない
-    counted: HashMap<PathBuf, (PathBuf, NaiveDate)>,
+    counted: HashMap<PathBuf, (PathBuf, Date)>,
     unsaved: usize,
     changed: bool,
 }
@@ -67,7 +68,7 @@ impl UsageLog {
     }
 
     /// 画像 `item`（元の場所）を振り分け先 `target` へ振り分けた。同じ画像をすでに数えていれば何もしない
-    pub fn record_move(&self, item: &Path, target: &Path, day: NaiveDate) {
+    pub fn record_move(&self, item: &Path, target: &Path, day: Date) {
         let mut inner = self.lock();
         if inner.counted.contains_key(item) {
             return;
@@ -102,10 +103,10 @@ impl UsageLog {
     }
 
     /// 振り分け先ごとの件数と最後に振り分けた日。`since` 以降（その日を含む）だけを数える。`None` は全期間
-    pub fn counts(&self, since: Option<NaiveDate>) -> HashMap<PathBuf, TargetUsage> {
+    pub fn counts(&self, since: Option<Date>) -> HashMap<PathBuf, TargetUsage> {
         let inner = self.lock();
         let mut result: HashMap<PathBuf, TargetUsage> = HashMap::new();
-        for (day, targets) in inner.days.range(since.unwrap_or(NaiveDate::MIN)..) {
+        for (day, targets) in inner.days.range(since.unwrap_or(Date::MIN)..) {
             for (target, &n) in targets {
                 if n == 0 {
                     continue;
@@ -119,14 +120,14 @@ impl UsageLog {
     }
 
     /// 古い日を捨てて書き出す。前回から変わっていなければ書かない。失敗しても記録は使い続けられる
-    pub fn save(&self, today: NaiveDate) -> io::Result<()> {
+    pub fn save(&self, today: Date) -> io::Result<()> {
         let _saving = self.saving.lock().unwrap_or_else(|e| e.into_inner());
         let stored = {
             let mut inner = self.lock();
             if !inner.changed {
                 return Ok(());
             }
-            if let Some(cutoff) = today.checked_sub_days(Days::new(KEEP_DAYS as u64)) {
+            if let Ok(cutoff) = today.checked_sub(Span::new().days(KEEP_DAYS)) {
                 inner.days.retain(|day, _| *day >= cutoff);
             }
             let days = inner
@@ -154,7 +155,7 @@ impl UsageLog {
 }
 
 /// 保存ファイルを読む。ない・壊れている・形式が違うときは空として扱う
-fn read_file(file: &Path) -> BTreeMap<NaiveDate, HashMap<PathBuf, u32>> {
+fn read_file(file: &Path) -> BTreeMap<Date, HashMap<PathBuf, u32>> {
     let Ok(text) = std::fs::read_to_string(file) else { return BTreeMap::new() };
     let Ok(stored) = serde_json::from_str::<UsageFile>(&text) else { return BTreeMap::new() };
     if stored.version != VERSION {
@@ -185,15 +186,15 @@ fn write_file(file: &Path, stored: &UsageFile) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    fn day(y: i32, m: u32, d: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    fn day(y: i32, m: u32, d: u32) -> Date {
+        Date::new(y as i16, m as i8, d as i8).unwrap()
     }
 
     fn file(dir: &tempfile::TempDir) -> PathBuf {
         dir.path().join("data").join("usage.json")
     }
 
-    fn count(log: &UsageLog, target: &str, since: Option<NaiveDate>) -> Option<TargetUsage> {
+    fn count(log: &UsageLog, target: &str, since: Option<Date>) -> Option<TargetUsage> {
         log.counts(since).get(Path::new(target)).cloned()
     }
 
