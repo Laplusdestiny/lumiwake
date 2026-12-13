@@ -367,6 +367,7 @@ pub fn start_session(
         excluded_targets,
     });
     if let Some(old) = old {
+        state.save_usage();
         // 前のフォルダで移動した画像の類似判定の記録を、移動先でも使えるようにしてから手放す
         state.carry_moves(crate::state::moved_images(std::iter::once(&old.session)));
         // 前のフォルダで削除予定にしたものは、終了時の確認まで引き継ぐ
@@ -402,22 +403,51 @@ pub struct ActionResult {
 
 #[tauri::command]
 pub fn perform(state: State<'_, AppState>, action: ActionArg) -> CmdResult<ActionResult> {
+    let mut target_dir = None;
     let action = match action {
         ActionArg::Move { target } => {
             let c = state.config();
             let t = c.config.targets.get(target).ok_or("振り分け先が見つかりません")?;
+            target_dir = Some(t.path.clone());
             Action::MoveTo { dir: t.path.clone(), label: t.display_name() }
         }
         ActionArg::Skip => Action::Skip,
         ActionArg::Delete => Action::Delete,
     };
-    let (_, view) = with_session(&state, |s| s.session.apply(action).map_err(|e| e.to_string()))?;
+    let (_, view) = with_session(&state, |s| {
+        let item = s.session.current();
+        let outcome = s.session.apply(action).map_err(|e| e.to_string())?;
+        // 同名ファイルの確認になったときは、まだ数えない（確認で移動したときに数える）
+        if let (Some(dir), Some(item)) = (&target_dir, item) {
+            count_move(&state, s, item, dir);
+        }
+        Ok(outcome)
+    })?;
+    state.save_usage_if_due();
     Ok(ActionResult { view, message: None })
+}
+
+/// 画像 `item` が振り分け先 `dir` へ移動していれば、振り分けた回数に数える
+fn count_move(state: &AppState, s: &SessionState, item: usize, dir: &Path) {
+    if let Some(it) = s.session.items().get(item) {
+        if matches!(it.status, Status::Moved { .. }) {
+            state.usage.record_move(&it.path, dir, crate::usage::today());
+        }
+    }
 }
 
 #[tauri::command]
 pub fn resolve_conflict(state: State<'_, AppState>, choice: ConflictChoice) -> CmdResult<ActionResult> {
-    let (_, view) = with_session(&state, |s| s.session.resolve_conflict(choice).map_err(|e| e.to_string()))?;
+    let (_, view) = with_session(&state, |s| {
+        let pending = s.session.pending_conflict().map(|c| (c.item, c.dir.clone()));
+        s.session.resolve_conflict(choice).map_err(|e| e.to_string())?;
+        // 「上書き」「両方残す」で移動したら数える（「既存を残す」は削除予定、「スキップ」は移動しない）
+        if let Some((item, dir)) = pending {
+            count_move(&state, s, item, &dir);
+        }
+        Ok(())
+    })?;
+    state.save_usage_if_due();
     Ok(ActionResult { view, message: None })
 }
 
@@ -432,7 +462,17 @@ pub fn cancel_conflict(state: State<'_, AppState>) -> CmdResult<SessionView> {
 
 #[tauri::command]
 pub fn undo(state: State<'_, AppState>) -> CmdResult<ActionResult> {
-    let (message, view) = with_session(&state, |s| s.session.undo().map_err(|e| e.to_string()))?;
+    let (message, view) = with_session(&state, |s| {
+        let last_move = s.session.recent_history(1).into_iter().find(|h| h.kind == HistoryKind::Move).map(|h| h.item);
+        let message = s.session.undo().map_err(|e| e.to_string())?;
+        // 振り分けを取り消したら、その回数を戻す
+        if let Some(it) = last_move.and_then(|i| s.session.items().get(i)) {
+            if !matches!(it.status, Status::Moved { .. }) {
+                state.usage.undo_move(&it.path);
+            }
+        }
+        Ok(message)
+    })?;
     Ok(ActionResult { view, message: Some(message) })
 }
 
@@ -875,11 +915,13 @@ fn finalize_all(state: &AppState) -> FinalizeReport {
 #[tauri::command]
 pub fn save_similar_cache(state: State<'_, AppState>) {
     state.save_prints();
+    state.save_usage();
 }
 
 #[tauri::command]
 pub fn exit_app(app: AppHandle, state: State<'_, AppState>) {
     state.save_prints();
+    state.save_usage();
     state.allow_exit.store(true, Ordering::SeqCst);
     app.exit(0);
 }
@@ -889,6 +931,7 @@ mod tests {
     use super::*;
     use crate::config::Target;
     use crate::decoder::tests::write_dummy;
+    use std::collections::HashMap;
     use tauri::test::{mock_app, MockRuntime};
     use tauri::{App, Manager};
     use tempfile::TempDir;
@@ -911,12 +954,25 @@ mod tests {
             }
             std::fs::write(src.join("memo.txt"), "画像ではない").unwrap();
             let app = mock_app();
-            app.manage(AppState::new(dir.path().join("conf").join("config.toml"), Self::cache_file(&dir)));
+            app.manage(AppState::new(
+                dir.path().join("conf").join("config.toml"),
+                Self::cache_file(&dir),
+                Self::usage_file(&dir),
+            ));
             let f = Fixture { dir, app };
             let mut config = f.config().config;
             config.targets = vec![f.target("1", "a"), f.target("2", "b")];
             save_config(f.state(), config).unwrap();
             f
+        }
+
+        fn usage_file(dir: &TempDir) -> PathBuf {
+            dir.path().join("data").join("usage.json")
+        }
+
+        /// 振り分け先（設定に書かれたパス）ごとの、振り分けた回数
+        fn usage(&self) -> HashMap<PathBuf, u32> {
+            self.state().usage.counts(None).into_iter().map(|(p, u)| (p, u.count)).collect()
         }
 
         fn cache_file(dir: &TempDir) -> PathBuf {
@@ -931,7 +987,11 @@ mod tests {
 
         fn relaunch_with(&mut self, cache: PathBuf) {
             let app = mock_app();
-            app.manage(AppState::new(self.dir.path().join("conf").join("config.toml"), cache));
+            app.manage(AppState::new(
+                self.dir.path().join("conf").join("config.toml"),
+                cache,
+                Self::usage_file(&self.dir),
+            ));
             self.app = app;
         }
 
@@ -1110,6 +1170,80 @@ mod tests {
         assert!(f.path("trash/1.png").exists());
     }
 
+    // ---- 振り分けた回数（#30） ----
+
+    #[test]
+    fn moves_are_counted_per_target() {
+        let f = Fixture::new();
+        f.start();
+        f.act(ActionArg::Move { target: 0 });
+        f.act(ActionArg::Skip);
+        f.act(ActionArg::Delete);
+        f.start();
+        f.act(ActionArg::Move { target: 1 }); // 読み込み直した先頭の 2.png を b へ
+        let usage = f.usage();
+        assert_eq!(usage.get(&f.path("a")), Some(&1));
+        assert_eq!(usage.get(&f.path("b")), Some(&1));
+        assert_eq!(usage.len(), 2, "削除・スキップは数えない");
+    }
+
+    #[test]
+    fn undoing_a_move_takes_the_count_back() {
+        let f = Fixture::new();
+        f.start();
+        f.act(ActionArg::Move { target: 0 });
+        f.act(ActionArg::Delete);
+        undo(f.state()).unwrap();
+        assert_eq!(f.usage().get(&f.path("a")), Some(&1), "削除の取り消しは回数に関係しない");
+        undo(f.state()).unwrap();
+        assert!(f.usage().is_empty());
+    }
+
+    #[test]
+    fn conflict_moves_are_counted_once_even_after_undo_and_retry() {
+        let f = Fixture::new();
+        write_dummy(&f.path("a/1.png"), 4, 4);
+        f.start();
+        f.act(ActionArg::Move { target: 0 });
+        assert!(f.usage().is_empty(), "確認待ちの間は数えない");
+        resolve_conflict(f.state(), ConflictChoice::Overwrite).unwrap();
+        assert_eq!(f.usage().get(&f.path("a")), Some(&1));
+        undo(f.state()).unwrap();
+        assert!(f.usage().is_empty());
+        f.act(ActionArg::Move { target: 0 });
+        resolve_conflict(f.state(), ConflictChoice::KeepBoth).unwrap();
+        assert_eq!(f.usage().get(&f.path("a")), Some(&1));
+    }
+
+    #[test]
+    fn keep_existing_and_skip_in_a_conflict_are_not_counted() {
+        let f = Fixture::new();
+        write_dummy(&f.path("a/1.png"), 4, 4);
+        write_dummy(&f.path("a/2.png"), 4, 4);
+        f.start();
+        f.act(ActionArg::Move { target: 0 });
+        resolve_conflict(f.state(), ConflictChoice::KeepExisting).unwrap();
+        f.act(ActionArg::Move { target: 0 });
+        resolve_conflict(f.state(), ConflictChoice::Skip).unwrap();
+        assert!(f.usage().is_empty());
+    }
+
+    #[test]
+    fn usage_is_saved_on_exit_and_switch() {
+        let mut f = Fixture::new();
+        f.start();
+        f.act(ActionArg::Move { target: 0 });
+        save_similar_cache(f.state()); // 終了時・更新前と同じ書き出し
+        f.relaunch();
+        assert_eq!(f.usage().get(&f.path("a")), Some(&1), "アプリを終了しても残る");
+
+        f.start();
+        f.act(ActionArg::Move { target: 1 });
+        f.start(); // 仕分け元の切り替えでも書き出す
+        let saved = crate::usage::UsageLog::new(Fixture::usage_file(&f.dir)).counts(None);
+        assert_eq!(saved.get(&f.path("b")).map(|u| u.count), Some(1));
+    }
+
     #[test]
     fn conflict_is_shown_and_can_keep_both() {
         let f = Fixture::new();
@@ -1238,7 +1372,7 @@ mod tests {
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "targets = 1\n").unwrap();
         let app = mock_app();
-        app.manage(AppState::new(path, dir.path().join("similar-cache.json")));
+        app.manage(AppState::new(path, dir.path().join("similar-cache.json"), dir.path().join("usage.json")));
         let payload = get_config(app.state::<AppState>());
         assert!(payload.load_error.is_some());
         assert!(payload.config.targets.is_empty());

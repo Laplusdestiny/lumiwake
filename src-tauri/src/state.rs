@@ -6,6 +6,7 @@ use crate::fileops::{Session, Status};
 use crate::similar::references::Reference;
 use crate::similar::scan::SimilarScan;
 use crate::similar::store::{self, PrintStore};
+use crate::usage::{self, UsageLog};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -49,6 +50,8 @@ pub struct AppState {
     pub similar: Arc<SimilarScan>,
     /// 保存した類似判定の結果（アプリを終了しても残る）
     pub prints: Arc<PrintStore>,
+    /// 振り分けた回数の記録（AI がキー割り当ての見直しに使う）
+    pub usage: Arc<UsageLog>,
     /// 類似画像の確認で比べる振り分け先の画像（判定を始めるたびに集め直す）
     references: Mutex<ReferenceSet>,
     prefetcher: Prefetcher,
@@ -58,8 +61,8 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// `cache_path` は類似判定の結果を保存するファイル（ここではまだ読まない）
-    pub fn new(config_path: PathBuf, cache_path: PathBuf) -> Self {
+    /// `cache_path` は類似判定の結果、`usage_path` は振り分けた回数を保存するファイル（ここではまだ読まない）
+    pub fn new(config_path: PathBuf, cache_path: PathBuf, usage_path: PathBuf) -> Self {
         let (config, load_error) = match config::load_or_create(&config_path) {
             Ok(c) => (c, None),
             Err(e) => (Config::default(), Some(e.to_string())),
@@ -91,6 +94,7 @@ impl AppState {
             }))),
             prints,
             references: Mutex::new(ReferenceSet::default()),
+            usage: Arc::new(UsageLog::new(usage_path)),
             prefetcher,
             allow_exit: AtomicBool::new(false),
             next_generation: AtomicU64::new(1),
@@ -146,6 +150,20 @@ impl AppState {
                 _ => to,
             };
             self.prints.copy_record(&from, &to, now);
+        }
+    }
+
+    /// 振り分けた回数を書き出す。失敗しても仕分けは止めない
+    pub fn save_usage(&self) {
+        if let Err(e) = self.usage.save(usage::today()) {
+            eprintln!("振り分けた回数を保存できませんでした: {e}");
+        }
+    }
+
+    /// 新しく数えた件数がたまっていたら書き出す
+    pub fn save_usage_if_due(&self) {
+        if self.usage.unsaved() >= usage::SAVE_EVERY {
+            self.save_usage();
         }
     }
 

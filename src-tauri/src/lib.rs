@@ -27,7 +27,8 @@ pub fn run() {
         .setup(|app| {
             let config_path = app.path().app_config_dir()?.join("config.toml");
             let cache_path = app.path().app_cache_dir()?.join("similar-cache.json");
-            app.manage(AppState::new(config_path, cache_path));
+            let usage_path = app.path().app_data_dir()?.join("usage.json");
+            app.manage(AppState::new(config_path, cache_path, usage_path));
             Ok(())
         })
         .on_window_event(|window, event| {
