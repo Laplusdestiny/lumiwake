@@ -2330,6 +2330,7 @@ name = "lumiwake"
 version = "1.1.0"
 dependencies = [
  "chrono",
+ "dirs 7.0.0",
  "dunce",
  "image",
  "kamadak-exif",

@@ -3,6 +3,7 @@ pub mod config;
 pub mod decoder;
 pub mod fileops;
 pub mod format;
+pub mod mcp;
 pub mod protocol;
 pub mod scanner;
 pub mod similar;

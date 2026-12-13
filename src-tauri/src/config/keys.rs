@@ -30,6 +30,11 @@ impl fmt::Display for KeyCombo {
 }
 
 /// 名前付きキー（英字・数字・F キー以外）
+/// 英字・数字・テンキーの数字・F1〜F24 以外に使える、名前で書くキー
+pub fn named_keys() -> &'static [&'static str] {
+    NAMED_KEYS
+}
+
 const NAMED_KEYS: &[&str] = &[
     "Space",
     "Enter",
@@ -143,31 +148,49 @@ impl KeyCombo {
     }
 }
 
-/// WebView・OS が先に処理する、または処理する可能性が高いキー。
+/// WebView・OS が先に処理する、または処理する可能性が高いキー（正規形）と、その理由。
 /// 割り当てても効かないことがあるため、設定時に警告する。
+const RESERVED: &[(&[&str], &str)] = &[
+    (&["F5", "Ctrl+R", "Ctrl+Shift+R", "Ctrl+F5"], "WebView の再読み込み"),
+    (&["F12", "Ctrl+Shift+I", "Ctrl+Shift+J", "Ctrl+Shift+C"], "WebView の開発者ツール"),
+    (&["Ctrl+P"], "WebView の印刷"),
+    (&["Ctrl+F", "F3", "Ctrl+G", "Ctrl+Shift+G"], "WebView の検索"),
+    (&["Ctrl+U"], "WebView のソース表示"),
+    (&["F7"], "WebView のキャレットブラウズ"),
+    (&["Alt+Left", "Alt+Right", "Alt+Home"], "WebView の戻る／進む"),
+    (&["Alt+F4"], "OS のウィンドウを閉じる"),
+    (&["Ctrl+W", "Ctrl+N", "Ctrl+Shift+N", "Ctrl+T"], "ブラウザ操作（環境により効かない）"),
+    (&["Tab", "Shift+Tab"], "フォーカス移動"),
+    (&["Escape"], "Lumiwake がダイアログを閉じる・全画面を抜けるのに使用"),
+    (&["Ctrl+Comma"], "Lumiwake が設定画面を開くのに使用"),
+    (&["Ctrl+Q"], "Lumiwake の終了に使用"),
+];
+
 pub fn reserved_reason(combo: &KeyCombo) -> Option<&'static str> {
     let s = combo.to_string();
-    Some(match s.as_str() {
-        "F5" | "Ctrl+R" | "Ctrl+Shift+R" | "Ctrl+F5" => "WebView の再読み込み",
-        "F12" | "Ctrl+Shift+I" | "Ctrl+Shift+J" | "Ctrl+Shift+C" => "WebView の開発者ツール",
-        "Ctrl+P" => "WebView の印刷",
-        "Ctrl+F" | "F3" | "Ctrl+G" | "Ctrl+Shift+G" => "WebView の検索",
-        "Ctrl+U" => "WebView のソース表示",
-        "F7" => "WebView のキャレットブラウズ",
-        "Alt+Left" | "Alt+Right" | "Alt+Home" => "WebView の戻る／進む",
-        "Alt+F4" => "OS のウィンドウを閉じる",
-        "Ctrl+W" | "Ctrl+N" | "Ctrl+Shift+N" | "Ctrl+T" => "ブラウザ操作（環境により効かない）",
-        "Tab" | "Shift+Tab" => "フォーカス移動",
-        "Escape" => "Lumiwake がダイアログを閉じる・全画面を抜けるのに使用",
-        "Ctrl+Comma" => "Lumiwake が設定画面を開くのに使用",
-        "Ctrl+Q" => "Lumiwake の終了に使用",
-        _ => return None,
-    })
+    RESERVED.iter().find(|(keys, _)| keys.contains(&s.as_str())).map(|(_, reason)| *reason)
+}
+
+/// 予約キーの一覧（キー、理由）
+pub fn reserved_keys() -> Vec<(String, &'static str)> {
+    RESERVED.iter().flat_map(|(keys, reason)| keys.iter().map(move |k| (k.to_string(), *reason))).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reserved_keys_match_reserved_reason() {
+        let keys = reserved_keys();
+        assert!(keys.len() >= 20);
+        for (key, reason) in &keys {
+            let combo = KeyCombo::parse(key).unwrap();
+            assert_eq!(combo.to_string(), *key, "一覧は正規形で書く");
+            assert_eq!(reserved_reason(&combo), Some(*reason));
+        }
+        assert!(named_keys().contains(&"Space"));
+    }
 
     fn norm(s: &str) -> Option<String> {
         KeyCombo::parse(s).map(|c| c.to_string())
