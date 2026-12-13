@@ -7,6 +7,7 @@ pub mod protocol;
 pub mod scanner;
 pub mod similar;
 pub mod state;
+pub mod usage;
 
 use state::AppState;
 use std::sync::atomic::Ordering;
