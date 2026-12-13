@@ -42,6 +42,34 @@ export function openSettings(sec?: Section): void {
   notify();
 }
 
+/** 設定画面に、保存していない変更があるか */
+export function hasUnsavedChanges(): boolean {
+  return store.screen === "settings" && dirty;
+}
+
+/**
+ * 設定ファイルが外部（AI の MCP など）で変更された。編集中でなければ読み直し、編集中なら知らせるだけにする
+ * （そのまま保存しようとしても、Rust 側が上書きを断る）
+ */
+export async function handleExternalConfigChange(): Promise<void> {
+  if (hasUnsavedChanges()) {
+    toast("設定ファイルが外部で変更されました。保存する前に「ファイルから再読み込み」で読み直してください", "error");
+    return;
+  }
+  try {
+    store.config = await api.reloadConfig();
+  } catch (e) {
+    toast(errorText(e), "error");
+    return;
+  }
+  if (store.screen === "settings") {
+    draft = structuredClone(store.config.config);
+    issues = store.config.issues;
+  }
+  toast("設定ファイルが変更されたので読み直しました");
+  notify();
+}
+
 export async function closeSettings(): Promise<void> {
   if (dirty) {
     const ok = await ask("保存していない変更があります。破棄して戻りますか？", {

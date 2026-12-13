@@ -50,6 +50,8 @@ pub struct AppState {
     pub similar: Arc<SimilarScan>,
     /// 保存した類似判定の結果（アプリを終了しても残る）
     pub prints: Arc<PrintStore>,
+    /// 設定ファイルの中身（アプリが最後に読んだ／書いた時点）。AI（MCP）などによる外部での変更を見分ける
+    config_text: Mutex<Option<String>>,
     /// 振り分けた回数の記録（AI がキー割り当ての見直しに使う）
     pub usage: Arc<UsageLog>,
     /// 類似画像の確認で比べる振り分け先の画像（判定を始めるたびに集め直す）
@@ -74,7 +76,7 @@ impl AppState {
         let prefetcher =
             Prefetcher::start(workers, cache.clone(), Arc::new(move |p: &Path| make_preview(&loader_registry, p)));
         let prints = Arc::new(PrintStore::new(cache_path));
-        AppState {
+        let state = AppState {
             config_path,
             config: Mutex::new(ConfigState { config, load_error }),
             session: Mutex::new(None),
@@ -95,10 +97,13 @@ impl AppState {
             prints,
             references: Mutex::new(ReferenceSet::default()),
             usage: Arc::new(UsageLog::new(usage_path)),
+            config_text: Mutex::new(None),
             prefetcher,
             allow_exit: AtomicBool::new(false),
             next_generation: AtomicU64::new(1),
-        }
+        };
+        state.remember_config_file();
+        state
     }
 
     pub fn config(&self) -> MutexGuard<'_, ConfigState> {
@@ -151,6 +156,19 @@ impl AppState {
             };
             self.prints.copy_record(&from, &to, now);
         }
+    }
+
+    /// 今の設定ファイルの中身を、アプリが知っている内容として覚える（アプリが読んだ・書いた直後に呼ぶ）
+    pub fn remember_config_file(&self) {
+        let text = std::fs::read_to_string(&self.config_path).ok();
+        *self.config_text.lock().unwrap_or_else(|e| e.into_inner()) = text;
+    }
+
+    /// 設定ファイルが外部で変更されていれば、その中身。ファイルがなければ変わっていない扱い
+    pub fn external_config_change(&self) -> Option<String> {
+        let now = std::fs::read_to_string(&self.config_path).ok()?;
+        let known = self.config_text.lock().unwrap_or_else(|e| e.into_inner());
+        (known.as_deref() != Some(now.as_str())).then_some(now)
     }
 
     /// 振り分けた回数を書き出す。失敗しても仕分けは止めない

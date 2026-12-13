@@ -29,6 +29,7 @@ pub fn run() {
             let cache_path = app.path().app_cache_dir()?.join("similar-cache.json");
             let usage_path = app.path().app_data_dir()?.join("usage.json");
             app.manage(AppState::new(config_path, cache_path, usage_path));
+            watch_config_file(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -75,4 +76,23 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("Lumiwake の起動に失敗しました");
+}
+
+/// 設定ファイルが外部（AI の MCP など）で変更されたら、画面に知らせる（2 秒ごとに確かめる）。
+/// 同じ変更では 1 回だけ知らせる
+fn watch_config_file(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        let mut notified: Option<String> = None;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            match app.state::<AppState>().external_config_change() {
+                Some(text) if notified.as_ref() != Some(&text) => {
+                    let _ = app.emit("lumiwake://config-changed", ());
+                    notified = Some(text);
+                }
+                Some(_) => {}
+                None => notified = None,
+            }
+        }
+    });
 }

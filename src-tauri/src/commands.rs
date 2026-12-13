@@ -64,7 +64,12 @@ pub fn validate_config(config: Config) -> Vec<Issue> {
 
 #[tauri::command]
 pub fn save_config(state: State<'_, AppState>, config: Config) -> CmdResult<ConfigPayload> {
+    // AI（MCP）などが外で書き換えた内容を、画面の古い内容で上書きしない
+    if state.external_config_change().is_some() {
+        return Err("設定ファイルが外部で変更されています。ファイルから再読み込みしてから保存してください".into());
+    }
     let (saved, _) = config::save(&state.config_path, &config).map_err(|e| e.to_string())?;
+    state.remember_config_file();
     apply_config(&state, saved, None);
     Ok(config_payload(&state))
 }
@@ -73,6 +78,7 @@ pub fn save_config(state: State<'_, AppState>, config: Config) -> CmdResult<Conf
 pub fn reload_config(state: State<'_, AppState>) -> CmdResult<ConfigPayload> {
     let text = std::fs::read_to_string(&state.config_path).map_err(|e| e.to_string())?;
     let loaded = config::parse(&text, &state.config_path).map_err(|e| e.to_string())?;
+    state.remember_config_file();
     apply_config(&state, loaded, None);
     Ok(config_payload(&state))
 }
@@ -105,7 +111,10 @@ fn apply_config(state: &AppState, config: Config, load_error: Option<String>) {
 /// 保存できない場合（ファイルに誤りがある）はメモリ上だけ変更する。
 fn remember(state: &AppState, patch: impl Fn(&mut Config)) {
     match config::update_file(&state.config_path, &patch) {
-        Ok(updated) => apply_config(state, updated, None),
+        Ok(updated) => {
+            state.remember_config_file();
+            apply_config(state, updated, None)
+        }
         Err(_) => patch(&mut state.config().config),
     }
 }
@@ -1168,6 +1177,37 @@ mod tests {
         f.set_delete_folder("trash");
         f.act(ActionArg::Delete);
         assert!(f.path("trash/1.png").exists());
+    }
+
+    // ---- 設定ファイルの外部での変更（#30） ----
+
+    #[test]
+    fn external_edits_are_detected_and_block_saving() {
+        let f = Fixture::new();
+        assert!(f.state().external_config_change().is_none());
+        let path = f.state().config_path.clone();
+        let edited = std::fs::read_to_string(&path).unwrap() + "\n# AI が書き換えた\n";
+        std::fs::write(&path, &edited).unwrap();
+        assert!(f.state().external_config_change().is_some(), "外で書き換えられた");
+        let err = save_config(f.state(), f.config().config).err().unwrap();
+        assert_eq!(err, "設定ファイルが外部で変更されています。ファイルから再読み込みしてから保存してください");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited, "上書きしない");
+        reload_config(f.state()).unwrap();
+        assert!(f.state().external_config_change().is_none());
+        save_config(f.state(), f.config().config).unwrap();
+    }
+
+    #[test]
+    fn the_apps_own_writes_are_not_external() {
+        let f = Fixture::new();
+        save_config(f.state(), f.config().config).unwrap();
+        assert!(f.state().external_config_change().is_none(), "画面からの保存");
+        set_view_mode(f.state(), config::ViewMode::Focus);
+        assert!(f.state().external_config_change().is_none(), "表示モードの自動保存");
+        f.start();
+        assert!(f.state().external_config_change().is_none(), "前回の仕分け元の自動保存");
+        forget_source(f.state(), lossy(&f.path("src")));
+        assert!(f.state().external_config_change().is_none(), "履歴から外す");
     }
 
     // ---- 振り分けた回数（#30） ----

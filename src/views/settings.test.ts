@@ -277,6 +277,42 @@ describe("並び順", () => {
   });
 });
 
+describe("設定ファイルの外部での変更", () => {
+  it("編集していなければ読み直して知らせる", async () => {
+    const changed = makeConfig({ prefetch: 7 });
+    api.reloadConfig.mockResolvedValue(changed);
+    expect(s.hasUnsavedChanges()).toBe(false);
+    await s.handleExternalConfigChange();
+    expect(store.config).toBe(changed);
+    expect(toast).toHaveBeenCalledWith("設定ファイルが変更されたので読み直しました");
+    // 開いている設定画面の内容も新しい設定になる（このまま保存しても古い内容で上書きしない）
+    api.saveConfig.mockImplementation(async (c) => ({ ...makeConfig(), config: c }));
+    input("prefetch", "3");
+    await click("save-config");
+    expect(api.saveConfig.mock.calls[0][0].targets).toEqual(changed.config.targets);
+  });
+
+  it("編集中なら読み直さずに知らせる", async () => {
+    input("prefetch", "3");
+    expect(s.hasUnsavedChanges()).toBe(true);
+    const before = store.config;
+    await s.handleExternalConfigChange();
+    expect(api.reloadConfig).not.toHaveBeenCalled();
+    expect(store.config).toBe(before);
+    expect(toast).toHaveBeenCalledWith(
+      "設定ファイルが外部で変更されました。保存する前に「ファイルから再読み込み」で読み直してください",
+      "error",
+    );
+  });
+
+  it("保存すると、編集中ではなくなる", async () => {
+    input("prefetch", "3");
+    api.saveConfig.mockResolvedValue(makeConfig({ prefetch: 3 }));
+    await click("save-config");
+    expect(s.hasUnsavedChanges()).toBe(false);
+  });
+});
+
 describe("保存・破棄・再読み込み", () => {
   it("保存すると設定を差し替え、保存ボタンを戻す", async () => {
     const saved = makeConfig({ prefetch: 2 });
