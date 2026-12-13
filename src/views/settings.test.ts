@@ -305,6 +305,36 @@ describe("設定ファイルの外部での変更", () => {
     );
   });
 
+  it("編集中に受けた変更は、編集を元に戻したときに読み直す", async () => {
+    input("prefetch", "3");
+    await s.handleExternalConfigChange();
+    expect(api.reloadConfig).not.toHaveBeenCalled();
+    const changed = makeConfig({ prefetch: 7 });
+    api.reloadConfig.mockResolvedValue(changed);
+    await click("revert-config");
+    await vi.waitFor(() => expect(store.config).toBe(changed));
+  });
+
+  it("編集中に受けた変更は、破棄して戻ったときに読み直す", async () => {
+    input("prefetch", "3");
+    await s.handleExternalConfigChange();
+    const changed = makeConfig({ prefetch: 7 });
+    api.reloadConfig.mockResolvedValue(changed);
+    dialog.ask.mockResolvedValueOnce(true);
+    await click("close-settings");
+    await vi.waitFor(() => expect(store.config).toBe(changed));
+  });
+
+  it("仕分け中なら、読み直したあと仕分けの状態も取り直す（並び順が変わっていてもずれないように）", async () => {
+    store.session = makeSession();
+    const reordered = makeSession({ generation: 2 });
+    api.getSession.mockResolvedValue(reordered);
+    api.imageInfo.mockReturnValue(new Promise(() => {}));
+    api.reloadConfig.mockResolvedValue(makeConfig({ sort_order: "taken_desc" }));
+    await s.handleExternalConfigChange();
+    expect(store.session).toBe(reordered);
+  });
+
   it("保存すると、編集中ではなくなる", async () => {
     input("prefetch", "3");
     api.saveConfig.mockResolvedValue(makeConfig({ prefetch: 3 }));

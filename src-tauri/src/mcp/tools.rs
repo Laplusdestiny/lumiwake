@@ -257,6 +257,9 @@ pub fn add_target(
     name: Option<String>,
     position: Option<usize>,
 ) -> Result<Change, String> {
+    if !Path::new(&path).is_absolute() {
+        return Err(format!("振り分け先のフォルダはフルパスで指定してください: {path}"));
+    }
     if !Path::new(&path).is_dir() {
         return Err(format!("振り分け先のフォルダが見つかりません: {path}"));
     }
@@ -462,6 +465,15 @@ mod tests {
         assert_eq!(err, format!("振り分け先のフォルダが見つかりません: {missing}"));
         let err = add_target(&env.paths, env.folder("a"), "5".into(), None, None).unwrap_err();
         assert!(err.contains("すでに登録されています"), "{err}");
+    }
+
+    #[test]
+    fn add_target_requires_a_full_path() {
+        // MCP の作業フォルダからの相対パスは、アプリから見ると別の場所を指してしまう
+        let env = Env::new();
+        let err = add_target(&env.paths, "a".into(), "1".into(), None, None).unwrap_err();
+        assert_eq!(err, "振り分け先のフォルダはフルパスで指定してください: a");
+        assert!(!env.paths.config.exists());
     }
 
     #[test]
