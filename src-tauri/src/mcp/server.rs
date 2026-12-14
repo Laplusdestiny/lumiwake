@@ -164,3 +164,66 @@ impl ServerHandler for LumiwakeServer {
             .with_instructions(INSTRUCTIONS)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+
+    fn params<T: serde::de::DeserializeOwned>(v: Value) -> Parameters<T> {
+        Parameters(serde_json::from_value(v).unwrap())
+    }
+
+    fn parse(result: Result<String, String>) -> Value {
+        serde_json::from_str(&result.unwrap()).unwrap()
+    }
+
+    /// 各ツールが引数を本体へ渡し、結果を JSON で返す（本体の細かい動きは tools.rs のテストで確かめる）
+    #[tokio::test]
+    async fn tools_pass_arguments_through_and_return_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = |name: &str| {
+            let path = dir.path().join(name);
+            std::fs::create_dir_all(&path).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let (a, b) = (folder("a"), folder("b"));
+        let server = LumiwakeServer::new(Paths {
+            config: dir.path().join("conf").join("config.toml"),
+            usage: dir.path().join("usage.json"),
+        });
+        server.add_target(params(json!({ "path": a, "key": "1" }))).await.unwrap();
+        server.add_target(params(json!({ "path": b, "key": "2", "name": "人物" }))).await.unwrap();
+
+        let usage = parse(server.get_usage(params(json!({ "days": 7 }))).await);
+        assert_eq!(usage["targets"].as_array().unwrap().len(), 2);
+        assert_eq!(usage["targets"][0]["count"], 0);
+        let keys = parse(server.list_keys().await);
+        assert!(keys["used"].as_array().unwrap().iter().any(|k| k["key"] == "1"));
+
+        server.reorder_targets(params(json!({ "order": [{ "path": b }, { "path": a }] }))).await.unwrap();
+        server.update_target(params(json!({ "target": { "key": "1" }, "name": "風景" }))).await.unwrap();
+        server.set_action_key(params(json!({ "action": "skip", "key": "Shift+9" }))).await.unwrap();
+        server
+            .apply_keymap(params(json!({ "assignments": [
+                { "target": { "path": a }, "key": "2" },
+                { "target": { "path": b }, "key": "1" }
+            ] })))
+            .await
+            .unwrap();
+        server.remove_target(params(json!({ "target": { "path": a } }))).await.unwrap();
+
+        let config = parse(server.get_config().await);
+        let targets = config["targets"].as_array().unwrap();
+        assert_eq!(targets.len(), 1);
+        assert_eq!(
+            (&targets[0]["path"], &targets[0]["key"], &targets[0]["name"]),
+            (&json!(b), &json!("1"), &json!("人物"))
+        );
+        let skip = config["action_keys"].as_array().unwrap().iter().find(|k| k["action"] == "skip").unwrap();
+        assert_eq!(skip["key"], "Shift+9");
+
+        let err = server.remove_target(params(json!({ "target": { "key": "9" } }))).await.unwrap_err();
+        assert!(!err.is_empty(), "見つからなければツールのエラーとして返す");
+    }
+}

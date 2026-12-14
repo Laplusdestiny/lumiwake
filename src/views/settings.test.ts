@@ -335,6 +335,15 @@ describe("設定ファイルの外部での変更", () => {
     expect(store.session).toBe(reordered);
   });
 
+  it("読み直しに失敗したら知らせて、今の設定のままにする", async () => {
+    api.reloadConfig.mockRejectedValue("設定ファイルを読めません");
+    const before = store.config;
+    await s.handleExternalConfigChange();
+    expect(store.config).toBe(before);
+    expect(toast).toHaveBeenCalledWith("設定ファイルを読めません", "error");
+    expect(toast).not.toHaveBeenCalledWith("設定ファイルが変更されたので読み直しました");
+  });
+
   it("保存すると、編集中ではなくなる", async () => {
     input("prefetch", "3");
     api.saveConfig.mockResolvedValue(makeConfig({ prefetch: 3 }));

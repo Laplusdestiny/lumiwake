@@ -171,6 +171,15 @@ impl AppState {
         (known.as_deref() != Some(now.as_str())).then_some(now)
     }
 
+    /// 設定ファイルの外部での変更を画面に知らせるか。同じ変更では 1 回だけ知らせる
+    /// （`notified` は前回確かめたときの変更。呼び出し側が持ち回る）
+    pub fn config_change_to_notify(&self, notified: &mut Option<String>) -> bool {
+        let change = self.external_config_change();
+        let notify = change.is_some() && change != *notified;
+        *notified = change;
+        notify
+    }
+
     /// 振り分けた回数を書き出す。失敗しても仕分けは止めない
     pub fn save_usage(&self) {
         if let Err(e) = self.usage.save(usage::today()) {

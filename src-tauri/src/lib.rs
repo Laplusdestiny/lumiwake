@@ -83,16 +83,11 @@ pub fn run() {
 /// 同じ変更では 1 回だけ知らせる
 fn watch_config_file(app: tauri::AppHandle) {
     std::thread::spawn(move || {
-        let mut notified: Option<String> = None;
+        let mut notified = None;
         loop {
             std::thread::sleep(std::time::Duration::from_secs(2));
-            match app.state::<AppState>().external_config_change() {
-                Some(text) if notified.as_ref() != Some(&text) => {
-                    let _ = app.emit("lumiwake://config-changed", ());
-                    notified = Some(text);
-                }
-                Some(_) => {}
-                None => notified = None,
+            if app.state::<AppState>().config_change_to_notify(&mut notified) {
+                let _ = app.emit("lumiwake://config-changed", ());
             }
         }
     });

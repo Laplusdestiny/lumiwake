@@ -83,16 +83,15 @@ impl UsageLog {
     pub fn undo_move(&self, item: &Path) {
         let mut inner = self.lock();
         let Some((target, day)) = inner.counted.remove(item) else { return };
-        if let Some(targets) = inner.days.get_mut(&day) {
-            if let Some(n) = targets.get_mut(&target) {
-                *n = n.saturating_sub(1);
-                if *n == 0 {
-                    targets.remove(&target);
-                }
-            }
-            if targets.is_empty() {
-                inner.days.remove(&day);
-            }
+        // 書き出しで古い日を捨てたあとなら、引く記録はもうない
+        let Some(targets) = inner.days.get_mut(&day) else { return };
+        let n = targets.entry(target.clone()).or_default();
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            targets.remove(&target);
+        }
+        if targets.is_empty() {
+            inner.days.remove(&day);
         }
         inner.changed = true;
     }
@@ -108,9 +107,6 @@ impl UsageLog {
         let mut result: HashMap<PathBuf, TargetUsage> = HashMap::new();
         for (day, targets) in inner.days.range(since.unwrap_or(Date::MIN)..) {
             for (target, &n) in targets {
-                if n == 0 {
-                    continue;
-                }
                 let entry = result.entry(target.clone()).or_insert(TargetUsage { count: 0, last_day: None });
                 entry.count += n;
                 entry.last_day = Some(*day);
@@ -127,9 +123,8 @@ impl UsageLog {
             if !inner.changed {
                 return Ok(());
             }
-            if let Ok(cutoff) = today.checked_sub(Span::new().days(KEEP_DAYS)) {
-                inner.days.retain(|day, _| *day >= cutoff);
-            }
+            let cutoff = today.checked_sub(Span::new().days(KEEP_DAYS)).unwrap_or(Date::MIN);
+            inner.days.retain(|day, _| *day >= cutoff);
             let days = inner
                 .days
                 .iter()
@@ -164,7 +159,10 @@ fn read_file(file: &Path) -> BTreeMap<Date, HashMap<PathBuf, u32>> {
     stored
         .days
         .into_iter()
-        .map(|(day, targets)| (day, targets.into_iter().map(|(p, n)| (PathBuf::from(p), n)).collect()))
+        // 0 件の記録（手で書き換えたものなど）は読まない。件数があるものだけを持つ
+        .map(|(day, targets)| {
+            (day, targets.into_iter().filter(|&(_, n)| n > 0).map(|(p, n)| (PathBuf::from(p), n)).collect())
+        })
         .collect()
 }
 
@@ -290,6 +288,56 @@ mod tests {
         log.save(day(2026, 12, 13)).unwrap();
         assert!(!path.exists(), "変わっていなければ書かない");
         assert_eq!(SAVE_EVERY, 20);
+    }
+
+    #[test]
+    fn undo_keeps_the_rest_of_the_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = UsageLog::new(file(&dir));
+        log.record_move(Path::new("/src/1.jpg"), Path::new("/a"), day(2026, 12, 1));
+        log.record_move(Path::new("/src/2.jpg"), Path::new("/a"), day(2026, 12, 1));
+        log.record_move(Path::new("/src/3.jpg"), Path::new("/b"), day(2026, 12, 1));
+        log.undo_move(Path::new("/src/1.jpg"));
+        assert_eq!(count(&log, "/a", None).unwrap().count, 1, "同じ日の残りは残す");
+        log.undo_move(Path::new("/src/2.jpg"));
+        assert_eq!(count(&log, "/a", None), None);
+        assert_eq!(count(&log, "/b", None).unwrap().count, 1, "同じ日のほかの振り分け先は残す");
+    }
+
+    #[test]
+    fn undo_after_the_day_was_dropped_does_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = UsageLog::new(file(&dir));
+        log.record_move(Path::new("/src/1.jpg"), Path::new("/a"), day(2024, 1, 1));
+        log.save(day(2026, 12, 13)).unwrap(); // 730 日より前なので捨てる
+        log.undo_move(Path::new("/src/1.jpg"));
+        assert!(log.counts(None).is_empty());
+        assert_eq!(log.unsaved(), 0);
+    }
+
+    #[test]
+    fn zero_counts_in_the_file_are_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, r#"{"version":1,"days":{"2026-12-01":{"/a":0,"/b":2},"2026-12-02":{"/a":0}}}"#).unwrap();
+        let log = UsageLog::new(path);
+        assert_eq!(count(&log, "/a", None), None);
+        assert_eq!(count(&log, "/b", None), Some(TargetUsage { count: 2, last_day: Some(day(2026, 12, 1)) }));
+    }
+
+    #[test]
+    fn save_removes_the_temporary_file_when_it_cannot_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = file(&dir);
+        std::fs::create_dir_all(&path).unwrap(); // 置き換え先がフォルダで、rename が失敗する
+        let log = UsageLog::new(path.clone());
+        log.record_move(Path::new("/src/1.jpg"), Path::new("/a"), day(2026, 12, 1));
+        assert!(log.save(day(2026, 12, 13)).is_err());
+        assert!(!path.with_extension("json.tmp").exists(), "一時ファイルを残さない");
+        std::fs::remove_dir(&path).unwrap();
+        log.save(day(2026, 12, 13)).unwrap();
+        assert!(path.is_file(), "失敗した分は次の書き出しで書く");
     }
 
     #[test]

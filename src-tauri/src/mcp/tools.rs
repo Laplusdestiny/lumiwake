@@ -468,6 +468,26 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_config_is_an_error() {
+        let env = Env::new();
+        std::fs::create_dir_all(&env.paths.config).unwrap(); // 設定ファイルの場所がフォルダで読めない
+        let err = get_config(&env.paths).err().unwrap();
+        assert!(err.starts_with("設定ファイルを読めません: "), "{err}");
+        assert!(add_target(&env.paths, env.folder("a"), "1".into(), None, None).is_err());
+    }
+
+    #[test]
+    fn change_is_refused_when_the_backup_cannot_be_written() {
+        let env = Env::with_targets();
+        let before = env.file();
+        std::fs::remove_file(env.bak()).unwrap();
+        std::fs::create_dir_all(env.bak()).unwrap(); // config.toml.bak がフォルダで、写せない
+        let err = remove_target(&env.paths, env.by_path("a")).err().unwrap();
+        assert!(err.starts_with("変更前の設定を残せませんでした: "), "{err}");
+        assert_eq!(env.file(), before, "残せなければ書き換えない");
+    }
+
+    #[test]
     fn add_target_requires_a_full_path() {
         // MCP の作業フォルダからの相対パスは、アプリから見ると別の場所を指してしまう
         let env = Env::new();

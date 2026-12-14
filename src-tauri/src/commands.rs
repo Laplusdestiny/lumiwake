@@ -5,7 +5,8 @@
 use crate::config::{self, Config, Issue};
 use crate::decoder::{self, FormatSupport};
 use crate::fileops::{
-    self, Action, ConflictChoice, DeletionReason, FinalizeReport, HistoryKind, PendingDeletion, Session, Status,
+    self, Action, ConflictChoice, DeletionReason, FileOpError, FinalizeReport, HistoryKind, PendingDeletion, Session,
+    Status,
 };
 use crate::scanner::{self, ScanOptions};
 use crate::similar::group::{Candidate, MemberId};
@@ -438,22 +439,23 @@ pub fn perform(state: State<'_, AppState>, action: ActionArg) -> CmdResult<Actio
 
 /// 画像 `item` が振り分け先 `dir` へ移動していれば、振り分けた回数に数える
 fn count_move(state: &AppState, s: &SessionState, item: usize, dir: &Path) {
-    if let Some(it) = s.session.items().get(item) {
-        if matches!(it.status, Status::Moved { .. }) {
-            state.usage.record_move(&it.path, dir, crate::usage::today());
-        }
+    let moved = s.session.items().get(item).filter(|it| matches!(it.status, Status::Moved { .. }));
+    if let Some(it) = moved {
+        state.usage.record_move(&it.path, dir, crate::usage::today());
     }
 }
 
 #[tauri::command]
 pub fn resolve_conflict(state: State<'_, AppState>, choice: ConflictChoice) -> CmdResult<ActionResult> {
     let (_, view) = with_session(&state, |s| {
-        let pending = s.session.pending_conflict().map(|c| (c.item, c.dir.clone()));
+        let (item, dir) = s
+            .session
+            .pending_conflict()
+            .map(|c| (c.item, c.dir.clone()))
+            .ok_or_else(|| FileOpError::NoPendingConflict.to_string())?;
         s.session.resolve_conflict(choice).map_err(|e| e.to_string())?;
         // 「上書き」「両方残す」で移動したら数える（「既存を残す」は削除予定、「スキップ」は移動しない）
-        if let Some((item, dir)) = pending {
-            count_move(&state, s, item, &dir);
-        }
+        count_move(&state, s, item, &dir);
         Ok(())
     })?;
     state.save_usage_if_due();
@@ -475,10 +477,10 @@ pub fn undo(state: State<'_, AppState>) -> CmdResult<ActionResult> {
         let last_move = s.session.recent_history(1).into_iter().find(|h| h.kind == HistoryKind::Move).map(|h| h.item);
         let message = s.session.undo().map_err(|e| e.to_string())?;
         // 振り分けを取り消したら、その回数を戻す
-        if let Some(it) = last_move.and_then(|i| s.session.items().get(i)) {
-            if !matches!(it.status, Status::Moved { .. }) {
-                state.usage.undo_move(&it.path);
-            }
+        let undone =
+            last_move.and_then(|i| s.session.items().get(i)).filter(|it| !matches!(it.status, Status::Moved { .. }));
+        if let Some(it) = undone {
+            state.usage.undo_move(&it.path);
         }
         Ok(message)
     })?;
@@ -1210,6 +1212,25 @@ mod tests {
         assert!(f.state().external_config_change().is_none(), "履歴から外す");
     }
 
+    #[test]
+    fn each_external_change_is_notified_once() {
+        let f = Fixture::new();
+        let state = f.state();
+        let file = f.path("conf/config.toml");
+        let original = std::fs::read_to_string(&file).unwrap();
+        let mut notified = None;
+        assert!(!state.config_change_to_notify(&mut notified), "変わっていない");
+        std::fs::write(&file, format!("{original}\n# 1")).unwrap();
+        assert!(state.config_change_to_notify(&mut notified));
+        assert!(!state.config_change_to_notify(&mut notified), "同じ変更は 1 回だけ");
+        std::fs::write(&file, format!("{original}\n# 2")).unwrap();
+        assert!(state.config_change_to_notify(&mut notified), "次の変更はまた知らせる");
+        std::fs::write(&file, &original).unwrap();
+        assert!(!state.config_change_to_notify(&mut notified), "元に戻れば知らせない");
+        std::fs::write(&file, format!("{original}\n# 2")).unwrap();
+        assert!(state.config_change_to_notify(&mut notified), "戻ったあとの同じ変更は改めて知らせる");
+    }
+
     // ---- 振り分けた回数（#30） ----
 
     #[test]
@@ -1266,6 +1287,51 @@ mod tests {
         f.act(ActionArg::Move { target: 0 });
         resolve_conflict(f.state(), ConflictChoice::Skip).unwrap();
         assert!(f.usage().is_empty());
+    }
+
+    #[test]
+    fn resolving_without_a_conflict_is_an_error() {
+        let f = Fixture::new();
+        f.start();
+        assert!(resolve_conflict(f.state(), ConflictChoice::Overwrite).is_err());
+        assert!(f.usage().is_empty());
+    }
+
+    #[test]
+    fn undoing_a_skip_leaves_the_counts_alone() {
+        let f = Fixture::new();
+        f.start();
+        f.act(ActionArg::Move { target: 0 });
+        f.act(ActionArg::Skip);
+        undo(f.state()).unwrap();
+        assert_eq!(f.usage().get(&f.path("a")), Some(&1));
+    }
+
+    #[test]
+    fn usage_is_saved_once_enough_moves_pile_up() {
+        let f = Fixture::new();
+        let state = f.state();
+        let day = crate::usage::today();
+        for i in 0..crate::usage::SAVE_EVERY - 1 {
+            state.usage.record_move(&f.path(&format!("src/{i}.png")), &f.path("a"), day);
+        }
+        state.save_usage_if_due();
+        assert!(!Fixture::usage_file(&f.dir).exists(), "まだ書かない");
+        state.usage.record_move(&f.path("src/last.png"), &f.path("a"), day);
+        state.save_usage_if_due();
+        let saved = crate::usage::UsageLog::new(Fixture::usage_file(&f.dir)).counts(None);
+        assert_eq!(saved.get(&f.path("a")).map(|u| u.count), Some(crate::usage::SAVE_EVERY as u32));
+    }
+
+    #[test]
+    fn usage_save_failure_does_not_stop_sorting() {
+        let f = Fixture::new();
+        // 保存先がフォルダで、書き出しに失敗する
+        std::fs::create_dir_all(Fixture::usage_file(&f.dir)).unwrap();
+        f.start();
+        f.act(ActionArg::Move { target: 0 });
+        save_similar_cache(f.state());
+        assert_eq!(f.usage().get(&f.path("a")), Some(&1), "記録は使い続ける");
     }
 
     #[test]

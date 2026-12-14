@@ -117,3 +117,19 @@ fn mcp_mode_lists_and_runs_tools_over_stdio() {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
+
+#[test]
+fn closing_stdin_before_initialize_exits_with_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_lumiwake"))
+        .arg("--mcp")
+        .env("XDG_CONFIG_HOME", dir.path().join("config"))
+        .env("XDG_DATA_HOME", dir.path().join("data"))
+        .env("HOME", dir.path())
+        .stdin(Stdio::null())
+        .output()
+        .expect("--mcp で起動できる");
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("MCP のクライアントとつなげません"), "{stderr}");
+}
