@@ -33,6 +33,7 @@ import {
   isCapturing,
   openSettings,
   renderSettings,
+  handleExternalConfigChange,
 } from "./views/settings";
 import { handleSorterKey, initSidebarResize, onModeChange, renderSorter, setMode, togglePaths } from "./views/sorter";
 import { chooseSource, forgetSource, moveRecentSource, pickSource, renderStart, startFromForm } from "./views/start";
@@ -229,6 +230,8 @@ async function boot(): Promise<void> {
   }
   // ウィンドウの閉じるボタン: 削除予定があれば確認してから終了する
   await listen("lumiwake://close-requested", () => void requestQuit());
+  // AI（MCP）などが設定ファイルを書き換えたら読み直す
+  await listen("lumiwake://config-changed", () => void handleExternalConfigChange());
   if (store.config.config.general.check_updates) void checkForUpdates();
 }
 

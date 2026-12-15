@@ -3,10 +3,12 @@ pub mod config;
 pub mod decoder;
 pub mod fileops;
 pub mod format;
+pub mod mcp;
 pub mod protocol;
 pub mod scanner;
 pub mod similar;
 pub mod state;
+pub mod usage;
 
 use state::AppState;
 use std::sync::atomic::Ordering;
@@ -26,7 +28,9 @@ pub fn run() {
         .setup(|app| {
             let config_path = app.path().app_config_dir()?.join("config.toml");
             let cache_path = app.path().app_cache_dir()?.join("similar-cache.json");
-            app.manage(AppState::new(config_path, cache_path));
+            let usage_path = app.path().app_data_dir()?.join("usage.json");
+            app.manage(AppState::new(config_path, cache_path, usage_path));
+            watch_config_file(app.handle().clone());
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -73,4 +77,18 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("Lumiwake の起動に失敗しました");
+}
+
+/// 設定ファイルが外部（AI の MCP など）で変更されたら、画面に知らせる（2 秒ごとに確かめる）。
+/// 同じ変更では 1 回だけ知らせる
+fn watch_config_file(app: tauri::AppHandle) {
+    std::thread::spawn(move || {
+        let mut notified = None;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            if app.state::<AppState>().config_change_to_notify(&mut notified) {
+                let _ = app.emit("lumiwake://config-changed", ());
+            }
+        }
+    });
 }

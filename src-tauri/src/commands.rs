@@ -5,7 +5,8 @@
 use crate::config::{self, Config, Issue};
 use crate::decoder::{self, FormatSupport};
 use crate::fileops::{
-    self, Action, ConflictChoice, DeletionReason, FinalizeReport, HistoryKind, PendingDeletion, Session, Status,
+    self, Action, ConflictChoice, DeletionReason, FileOpError, FinalizeReport, HistoryKind, PendingDeletion, Session,
+    Status,
 };
 use crate::scanner::{self, ScanOptions};
 use crate::similar::group::{Candidate, MemberId};
@@ -64,7 +65,12 @@ pub fn validate_config(config: Config) -> Vec<Issue> {
 
 #[tauri::command]
 pub fn save_config(state: State<'_, AppState>, config: Config) -> CmdResult<ConfigPayload> {
+    // AI（MCP）などが外で書き換えた内容を、画面の古い内容で上書きしない
+    if state.external_config_change().is_some() {
+        return Err("設定ファイルが外部で変更されています。ファイルから再読み込みしてから保存してください".into());
+    }
     let (saved, _) = config::save(&state.config_path, &config).map_err(|e| e.to_string())?;
+    state.remember_config_file();
     apply_config(&state, saved, None);
     Ok(config_payload(&state))
 }
@@ -73,6 +79,7 @@ pub fn save_config(state: State<'_, AppState>, config: Config) -> CmdResult<Conf
 pub fn reload_config(state: State<'_, AppState>) -> CmdResult<ConfigPayload> {
     let text = std::fs::read_to_string(&state.config_path).map_err(|e| e.to_string())?;
     let loaded = config::parse(&text, &state.config_path).map_err(|e| e.to_string())?;
+    state.remember_config_file();
     apply_config(&state, loaded, None);
     Ok(config_payload(&state))
 }
@@ -105,7 +112,10 @@ fn apply_config(state: &AppState, config: Config, load_error: Option<String>) {
 /// 保存できない場合（ファイルに誤りがある）はメモリ上だけ変更する。
 fn remember(state: &AppState, patch: impl Fn(&mut Config)) {
     match config::update_file(&state.config_path, &patch) {
-        Ok(updated) => apply_config(state, updated, None),
+        Ok(updated) => {
+            state.remember_config_file();
+            apply_config(state, updated, None)
+        }
         Err(_) => patch(&mut state.config().config),
     }
 }
@@ -367,6 +377,7 @@ pub fn start_session(
         excluded_targets,
     });
     if let Some(old) = old {
+        state.save_usage();
         // 前のフォルダで移動した画像の類似判定の記録を、移動先でも使えるようにしてから手放す
         state.carry_moves(crate::state::moved_images(std::iter::once(&old.session)));
         // 前のフォルダで削除予定にしたものは、終了時の確認まで引き継ぐ
@@ -402,22 +413,52 @@ pub struct ActionResult {
 
 #[tauri::command]
 pub fn perform(state: State<'_, AppState>, action: ActionArg) -> CmdResult<ActionResult> {
+    let mut target_dir = None;
     let action = match action {
         ActionArg::Move { target } => {
             let c = state.config();
             let t = c.config.targets.get(target).ok_or("振り分け先が見つかりません")?;
+            target_dir = Some(t.path.clone());
             Action::MoveTo { dir: t.path.clone(), label: t.display_name() }
         }
         ActionArg::Skip => Action::Skip,
         ActionArg::Delete => Action::Delete,
     };
-    let (_, view) = with_session(&state, |s| s.session.apply(action).map_err(|e| e.to_string()))?;
+    let (_, view) = with_session(&state, |s| {
+        let item = s.session.current();
+        let outcome = s.session.apply(action).map_err(|e| e.to_string())?;
+        // 同名ファイルの確認になったときは、まだ数えない（確認で移動したときに数える）
+        if let (Some(dir), Some(item)) = (&target_dir, item) {
+            count_move(&state, s, item, dir);
+        }
+        Ok(outcome)
+    })?;
+    state.save_usage_if_due();
     Ok(ActionResult { view, message: None })
+}
+
+/// 画像 `item` が振り分け先 `dir` へ移動していれば、振り分けた回数に数える
+fn count_move(state: &AppState, s: &SessionState, item: usize, dir: &Path) {
+    let moved = s.session.items().get(item).filter(|it| matches!(it.status, Status::Moved { .. }));
+    if let Some(it) = moved {
+        state.usage.record_move(&it.path, dir, crate::usage::today());
+    }
 }
 
 #[tauri::command]
 pub fn resolve_conflict(state: State<'_, AppState>, choice: ConflictChoice) -> CmdResult<ActionResult> {
-    let (_, view) = with_session(&state, |s| s.session.resolve_conflict(choice).map_err(|e| e.to_string()))?;
+    let (_, view) = with_session(&state, |s| {
+        let (item, dir) = s
+            .session
+            .pending_conflict()
+            .map(|c| (c.item, c.dir.clone()))
+            .ok_or_else(|| FileOpError::NoPendingConflict.to_string())?;
+        s.session.resolve_conflict(choice).map_err(|e| e.to_string())?;
+        // 「上書き」「両方残す」で移動したら数える（「既存を残す」は削除予定、「スキップ」は移動しない）
+        count_move(&state, s, item, &dir);
+        Ok(())
+    })?;
+    state.save_usage_if_due();
     Ok(ActionResult { view, message: None })
 }
 
@@ -432,7 +473,17 @@ pub fn cancel_conflict(state: State<'_, AppState>) -> CmdResult<SessionView> {
 
 #[tauri::command]
 pub fn undo(state: State<'_, AppState>) -> CmdResult<ActionResult> {
-    let (message, view) = with_session(&state, |s| s.session.undo().map_err(|e| e.to_string()))?;
+    let (message, view) = with_session(&state, |s| {
+        let last_move = s.session.recent_history(1).into_iter().find(|h| h.kind == HistoryKind::Move).map(|h| h.item);
+        let message = s.session.undo().map_err(|e| e.to_string())?;
+        // 振り分けを取り消したら、その回数を戻す
+        let undone =
+            last_move.and_then(|i| s.session.items().get(i)).filter(|it| !matches!(it.status, Status::Moved { .. }));
+        if let Some(it) = undone {
+            state.usage.undo_move(&it.path);
+        }
+        Ok(message)
+    })?;
     Ok(ActionResult { view, message: Some(message) })
 }
 
@@ -875,11 +926,13 @@ fn finalize_all(state: &AppState) -> FinalizeReport {
 #[tauri::command]
 pub fn save_similar_cache(state: State<'_, AppState>) {
     state.save_prints();
+    state.save_usage();
 }
 
 #[tauri::command]
 pub fn exit_app(app: AppHandle, state: State<'_, AppState>) {
     state.save_prints();
+    state.save_usage();
     state.allow_exit.store(true, Ordering::SeqCst);
     app.exit(0);
 }
@@ -889,6 +942,7 @@ mod tests {
     use super::*;
     use crate::config::Target;
     use crate::decoder::tests::write_dummy;
+    use std::collections::HashMap;
     use tauri::test::{mock_app, MockRuntime};
     use tauri::{App, Manager};
     use tempfile::TempDir;
@@ -911,12 +965,25 @@ mod tests {
             }
             std::fs::write(src.join("memo.txt"), "画像ではない").unwrap();
             let app = mock_app();
-            app.manage(AppState::new(dir.path().join("conf").join("config.toml"), Self::cache_file(&dir)));
+            app.manage(AppState::new(
+                dir.path().join("conf").join("config.toml"),
+                Self::cache_file(&dir),
+                Self::usage_file(&dir),
+            ));
             let f = Fixture { dir, app };
             let mut config = f.config().config;
             config.targets = vec![f.target("1", "a"), f.target("2", "b")];
             save_config(f.state(), config).unwrap();
             f
+        }
+
+        fn usage_file(dir: &TempDir) -> PathBuf {
+            dir.path().join("data").join("usage.json")
+        }
+
+        /// 振り分け先（設定に書かれたパス）ごとの、振り分けた回数
+        fn usage(&self) -> HashMap<PathBuf, u32> {
+            self.state().usage.counts(None).into_iter().map(|(p, u)| (p, u.count)).collect()
         }
 
         fn cache_file(dir: &TempDir) -> PathBuf {
@@ -931,7 +998,11 @@ mod tests {
 
         fn relaunch_with(&mut self, cache: PathBuf) {
             let app = mock_app();
-            app.manage(AppState::new(self.dir.path().join("conf").join("config.toml"), cache));
+            app.manage(AppState::new(
+                self.dir.path().join("conf").join("config.toml"),
+                cache,
+                Self::usage_file(&self.dir),
+            ));
             self.app = app;
         }
 
@@ -1110,6 +1181,175 @@ mod tests {
         assert!(f.path("trash/1.png").exists());
     }
 
+    // ---- 設定ファイルの外部での変更（#30） ----
+
+    #[test]
+    fn external_edits_are_detected_and_block_saving() {
+        let f = Fixture::new();
+        assert!(f.state().external_config_change().is_none());
+        let path = f.state().config_path.clone();
+        let edited = std::fs::read_to_string(&path).unwrap() + "\n# AI が書き換えた\n";
+        std::fs::write(&path, &edited).unwrap();
+        assert!(f.state().external_config_change().is_some(), "外で書き換えられた");
+        let err = save_config(f.state(), f.config().config).err().unwrap();
+        assert_eq!(err, "設定ファイルが外部で変更されています。ファイルから再読み込みしてから保存してください");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited, "上書きしない");
+        reload_config(f.state()).unwrap();
+        assert!(f.state().external_config_change().is_none());
+        save_config(f.state(), f.config().config).unwrap();
+    }
+
+    #[test]
+    fn the_apps_own_writes_are_not_external() {
+        let f = Fixture::new();
+        save_config(f.state(), f.config().config).unwrap();
+        assert!(f.state().external_config_change().is_none(), "画面からの保存");
+        set_view_mode(f.state(), config::ViewMode::Focus);
+        assert!(f.state().external_config_change().is_none(), "表示モードの自動保存");
+        f.start();
+        assert!(f.state().external_config_change().is_none(), "前回の仕分け元の自動保存");
+        forget_source(f.state(), lossy(&f.path("src")));
+        assert!(f.state().external_config_change().is_none(), "履歴から外す");
+    }
+
+    #[test]
+    fn each_external_change_is_notified_once() {
+        let f = Fixture::new();
+        let state = f.state();
+        let file = f.path("conf/config.toml");
+        let original = std::fs::read_to_string(&file).unwrap();
+        let mut notified = None;
+        assert!(!state.config_change_to_notify(&mut notified), "変わっていない");
+        std::fs::write(&file, format!("{original}\n# 1")).unwrap();
+        assert!(state.config_change_to_notify(&mut notified));
+        assert!(!state.config_change_to_notify(&mut notified), "同じ変更は 1 回だけ");
+        std::fs::write(&file, format!("{original}\n# 2")).unwrap();
+        assert!(state.config_change_to_notify(&mut notified), "次の変更はまた知らせる");
+        std::fs::write(&file, &original).unwrap();
+        assert!(!state.config_change_to_notify(&mut notified), "元に戻れば知らせない");
+        std::fs::write(&file, format!("{original}\n# 2")).unwrap();
+        assert!(state.config_change_to_notify(&mut notified), "戻ったあとの同じ変更は改めて知らせる");
+    }
+
+    // ---- 振り分けた回数（#30） ----
+
+    #[test]
+    fn moves_are_counted_per_target() {
+        let f = Fixture::new();
+        f.start();
+        f.act(ActionArg::Move { target: 0 });
+        f.act(ActionArg::Skip);
+        f.act(ActionArg::Delete);
+        f.start();
+        f.act(ActionArg::Move { target: 1 }); // 読み込み直した先頭の 2.png を b へ
+        let usage = f.usage();
+        assert_eq!(usage.get(&f.path("a")), Some(&1));
+        assert_eq!(usage.get(&f.path("b")), Some(&1));
+        assert_eq!(usage.len(), 2, "削除・スキップは数えない");
+    }
+
+    #[test]
+    fn undoing_a_move_takes_the_count_back() {
+        let f = Fixture::new();
+        f.start();
+        f.act(ActionArg::Move { target: 0 });
+        f.act(ActionArg::Delete);
+        undo(f.state()).unwrap();
+        assert_eq!(f.usage().get(&f.path("a")), Some(&1), "削除の取り消しは回数に関係しない");
+        undo(f.state()).unwrap();
+        assert!(f.usage().is_empty());
+    }
+
+    #[test]
+    fn conflict_moves_are_counted_once_even_after_undo_and_retry() {
+        let f = Fixture::new();
+        write_dummy(&f.path("a/1.png"), 4, 4);
+        f.start();
+        f.act(ActionArg::Move { target: 0 });
+        assert!(f.usage().is_empty(), "確認待ちの間は数えない");
+        resolve_conflict(f.state(), ConflictChoice::Overwrite).unwrap();
+        assert_eq!(f.usage().get(&f.path("a")), Some(&1));
+        undo(f.state()).unwrap();
+        assert!(f.usage().is_empty());
+        f.act(ActionArg::Move { target: 0 });
+        resolve_conflict(f.state(), ConflictChoice::KeepBoth).unwrap();
+        assert_eq!(f.usage().get(&f.path("a")), Some(&1));
+    }
+
+    #[test]
+    fn keep_existing_and_skip_in_a_conflict_are_not_counted() {
+        let f = Fixture::new();
+        write_dummy(&f.path("a/1.png"), 4, 4);
+        write_dummy(&f.path("a/2.png"), 4, 4);
+        f.start();
+        f.act(ActionArg::Move { target: 0 });
+        resolve_conflict(f.state(), ConflictChoice::KeepExisting).unwrap();
+        f.act(ActionArg::Move { target: 0 });
+        resolve_conflict(f.state(), ConflictChoice::Skip).unwrap();
+        assert!(f.usage().is_empty());
+    }
+
+    #[test]
+    fn resolving_without_a_conflict_is_an_error() {
+        let f = Fixture::new();
+        f.start();
+        assert!(resolve_conflict(f.state(), ConflictChoice::Overwrite).is_err());
+        assert!(f.usage().is_empty());
+    }
+
+    #[test]
+    fn undoing_a_skip_leaves_the_counts_alone() {
+        let f = Fixture::new();
+        f.start();
+        f.act(ActionArg::Move { target: 0 });
+        f.act(ActionArg::Skip);
+        undo(f.state()).unwrap();
+        assert_eq!(f.usage().get(&f.path("a")), Some(&1));
+    }
+
+    #[test]
+    fn usage_is_saved_once_enough_moves_pile_up() {
+        let f = Fixture::new();
+        let state = f.state();
+        let day = crate::usage::today();
+        for i in 0..crate::usage::SAVE_EVERY - 1 {
+            state.usage.record_move(&f.path(&format!("src/{i}.png")), &f.path("a"), day);
+        }
+        state.save_usage_if_due();
+        assert!(!Fixture::usage_file(&f.dir).exists(), "まだ書かない");
+        state.usage.record_move(&f.path("src/last.png"), &f.path("a"), day);
+        state.save_usage_if_due();
+        let saved = crate::usage::UsageLog::new(Fixture::usage_file(&f.dir)).counts(None);
+        assert_eq!(saved.get(&f.path("a")).map(|u| u.count), Some(crate::usage::SAVE_EVERY as u32));
+    }
+
+    #[test]
+    fn usage_save_failure_does_not_stop_sorting() {
+        let f = Fixture::new();
+        // 保存先がフォルダで、書き出しに失敗する
+        std::fs::create_dir_all(Fixture::usage_file(&f.dir)).unwrap();
+        f.start();
+        f.act(ActionArg::Move { target: 0 });
+        save_similar_cache(f.state());
+        assert_eq!(f.usage().get(&f.path("a")), Some(&1), "記録は使い続ける");
+    }
+
+    #[test]
+    fn usage_is_saved_on_exit_and_switch() {
+        let mut f = Fixture::new();
+        f.start();
+        f.act(ActionArg::Move { target: 0 });
+        save_similar_cache(f.state()); // 終了時・更新前と同じ書き出し
+        f.relaunch();
+        assert_eq!(f.usage().get(&f.path("a")), Some(&1), "アプリを終了しても残る");
+
+        f.start();
+        f.act(ActionArg::Move { target: 1 });
+        f.start(); // 仕分け元の切り替えでも書き出す
+        let saved = crate::usage::UsageLog::new(Fixture::usage_file(&f.dir)).counts(None);
+        assert_eq!(saved.get(&f.path("b")).map(|u| u.count), Some(1));
+    }
+
     #[test]
     fn conflict_is_shown_and_can_keep_both() {
         let f = Fixture::new();
@@ -1238,7 +1478,7 @@ mod tests {
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "targets = 1\n").unwrap();
         let app = mock_app();
-        app.manage(AppState::new(path, dir.path().join("similar-cache.json")));
+        app.manage(AppState::new(path, dir.path().join("similar-cache.json"), dir.path().join("usage.json")));
         let payload = get_config(app.state::<AppState>());
         assert!(payload.load_error.is_some());
         assert!(payload.config.targets.is_empty());

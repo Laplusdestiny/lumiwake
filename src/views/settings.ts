@@ -15,6 +15,8 @@ let issues: Issue[] = [];
 let section: Section = "keys";
 let capture: Capture = null;
 let dirty = false;
+/** 編集中に設定ファイルが外部で変更された。編集を破棄したら読み直す */
+let externalChangePending = false;
 
 const ACTIONS: { name: keyof Config["keys"]; label: string }[] = [
   { name: "skip", label: "スキップ（保留）" },
@@ -42,6 +44,43 @@ export function openSettings(sec?: Section): void {
   notify();
 }
 
+/** 設定画面に、保存していない変更があるか */
+export function hasUnsavedChanges(): boolean {
+  return store.screen === "settings" && dirty;
+}
+
+/**
+ * 設定ファイルが外部（AI の MCP など）で変更された。編集中でなければ読み直し、編集中なら知らせるだけにする
+ * （そのまま保存しようとしても、Rust 側が上書きを断る）
+ */
+export async function handleExternalConfigChange(): Promise<void> {
+  if (hasUnsavedChanges()) {
+    externalChangePending = true;
+    toast("設定ファイルが外部で変更されました。保存する前に「ファイルから再読み込み」で読み直してください", "error");
+    return;
+  }
+  externalChangePending = false;
+  try {
+    store.config = await api.reloadConfig();
+    // 並び順が変わっていると画像の番号も変わるので、仕分け中の状態も取り直す（画面と違う画像を振り分けないように）
+    if (store.session) setSession(await api.getSession());
+  } catch (e) {
+    toast(errorText(e), "error");
+    return;
+  }
+  if (store.screen === "settings") {
+    draft = structuredClone(store.config.config);
+    issues = store.config.issues;
+  }
+  toast("設定ファイルが変更されたので読み直しました");
+  notify();
+}
+
+/** 編集を破棄したとき、編集中に外部で変更されていたら読み直す */
+function applyPendingExternalChange(): void {
+  if (externalChangePending) void handleExternalConfigChange();
+}
+
 export async function closeSettings(): Promise<void> {
   if (dirty) {
     const ok = await ask("保存していない変更があります。破棄して戻りますか？", {
@@ -57,6 +96,7 @@ export async function closeSettings(): Promise<void> {
   dirty = false;
   store.screen = store.session ? "sort" : "start";
   notify();
+  applyPendingExternalChange();
 }
 
 // ---- 変更と検証 ----
@@ -447,6 +487,7 @@ export async function handleSettingsAction(action: string, el: HTMLElement): Pro
       issues = store.config!.issues;
       dirty = false;
       notify();
+      applyPendingExternalChange();
       return true;
     case "open-config-file":
       await api.openConfigFile().catch((e) => toast(errorText(e), "error"));

@@ -56,14 +56,17 @@ function press(code: string, mods: Partial<KeyboardEventInit> = {}, target: Even
 }
 
 let listened: unknown[] = [];
+/** 起動時に待ち受けたイベントの名前 */
+let listenedEvents: unknown[] = [];
 let checkedUpdates = false;
 
 beforeAll(async () => {
   document.body.innerHTML = `<div id="app"></div>`;
   invoke.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => respond(cmd, args));
   await import("./main");
-  await vi.waitFor(() => expect(listen).toHaveBeenCalled());
+  await vi.waitFor(() => expect(listen).toHaveBeenCalledTimes(2));
   listened = listen.mock.calls[0];
+  listenedEvents = listen.mock.calls.map((c) => c[0]);
   checkedUpdates = checkForUpdates.mock.calls.length > 0;
 });
 
@@ -79,6 +82,7 @@ describe("起動", () => {
     expect(store.home).toBe("/home/u");
     expect(root().dataset.view).toBe("sort-sidebar");
     expect(listened[0]).toBe("lumiwake://close-requested");
+    expect(listenedEvents).toContain("lumiwake://config-changed");
     expect(checkedUpdates).toBe(true);
   });
 

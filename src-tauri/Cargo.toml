@@ -1,6 +1,6 @@
 [package]
 name = "lumiwake"
-version = "1.1.0"
+version = "1.2.0"
 description = "キーボード操作で画像をすばやくフォルダへ振り分けるデスクトップアプリ"
 authors = ["Laplusdestiny"]
 license = "MIT"
@@ -24,7 +24,15 @@ tauri-plugin-process = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+# MCP のモードで、アプリと同じ設定フォルダを求める（Tauri と同じ版）
+dirs = "7"
+# 振り分けた回数をローカル時刻の日付で記録する（rmcp が使っているのと同じ版。chrono は保守終了）
+jiff = { version = "1", features = ["serde"] }
 dunce = "1"
+# AI と MCP でつなぐ（lumiwake --mcp。標準入出力のサーバー）
+rmcp = { version = "3", default-features = false, features = ["server", "macros", "transport-io"] }
+schemars = "1"
+tokio = { version = "1", features = ["rt", "io-std", "macros"] }
 toml = "1"
 # 標準で使う形式だけを有効にし、配布サイズを抑える（AVIF は下の feature で追加）
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp", "tiff"] }

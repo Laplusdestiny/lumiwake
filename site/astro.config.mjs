@@ -26,6 +26,7 @@ export default defineConfig({
             { slug: "guides/install" },
             { slug: "guides/usage" },
             { slug: "guides/keys" },
+            { slug: "guides/mcp" },
           ],
         },
         {

@@ -149,7 +149,41 @@ impl Default for ActionKeys {
     }
 }
 
+/// 操作キーの名前（設定ファイルの [keys] のキー名）。`entries` と同じ順
+const ACTION_NAMES: [&str; 10] = [
+    "skip",
+    "delete",
+    "undo",
+    "prev",
+    "next",
+    "toggle_view",
+    "toggle_paths",
+    "toggle_grid",
+    "toggle_similar",
+    "keep_only",
+];
+
 impl ActionKeys {
+    /// 操作キーの一覧（名前、説明、キー）
+    pub fn named(&self) -> Vec<(&'static str, &'static str, String)> {
+        ACTION_NAMES.iter().zip(self.entries()).map(|(name, (label, key))| (*name, label, key.to_string())).collect()
+    }
+
+    /// 名前で操作キーを変える。名前が違えば false
+    pub fn set(&mut self, name: &str, key: String) -> bool {
+        match ACTION_NAMES.iter().zip(self.entries_mut()).find(|(n, _)| **n == name) {
+            Some((_, slot)) => {
+                *slot = key;
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub fn names() -> &'static [&'static str] {
+        &ACTION_NAMES
+    }
+
     fn entries(&self) -> [(&'static str, &str); 10] {
         [
             ("スキップ", &self.skip),
@@ -616,6 +650,22 @@ mod tests {
     fn syntax_errors_are_reported() {
         assert!(matches!(parse("[general\n", Path::new("x")), Err(ConfigError::Parse { .. })));
         assert!(matches!(parse("[general]\non_exit = \"never\"", Path::new("x")), Err(ConfigError::Parse { .. })));
+    }
+
+    #[test]
+    fn action_names_match_the_toml_keys() {
+        // 名前は設定ファイルの [keys] のキー名と同じ（MCP からはこの名前で指定する）
+        let table = toml::Value::try_from(ActionKeys::default()).unwrap();
+        let mut in_toml: Vec<&str> = table.as_table().unwrap().keys().map(String::as_str).collect();
+        let mut names = ActionKeys::names().to_vec();
+        in_toml.sort();
+        names.sort();
+        assert_eq!(names, in_toml);
+        let mut keys = ActionKeys::default();
+        assert!(keys.set("skip", "Ctrl+Space".into()));
+        assert_eq!(keys.skip, "Ctrl+Space");
+        assert!(!keys.set("jump", "J".into()));
+        assert_eq!(keys.named()[0], ("skip", "スキップ", "Ctrl+Space".to_string()));
     }
 
     #[test]

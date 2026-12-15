@@ -6,6 +6,7 @@ use crate::fileops::{Session, Status};
 use crate::similar::references::Reference;
 use crate::similar::scan::SimilarScan;
 use crate::similar::store::{self, PrintStore};
+use crate::usage::{self, UsageLog};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -49,6 +50,10 @@ pub struct AppState {
     pub similar: Arc<SimilarScan>,
     /// 保存した類似判定の結果（アプリを終了しても残る）
     pub prints: Arc<PrintStore>,
+    /// 設定ファイルの中身（アプリが最後に読んだ／書いた時点）。AI（MCP）などによる外部での変更を見分ける
+    config_text: Mutex<Option<String>>,
+    /// 振り分けた回数の記録（AI がキー割り当ての見直しに使う）
+    pub usage: Arc<UsageLog>,
     /// 類似画像の確認で比べる振り分け先の画像（判定を始めるたびに集め直す）
     references: Mutex<ReferenceSet>,
     prefetcher: Prefetcher,
@@ -58,8 +63,8 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// `cache_path` は類似判定の結果を保存するファイル（ここではまだ読まない）
-    pub fn new(config_path: PathBuf, cache_path: PathBuf) -> Self {
+    /// `cache_path` は類似判定の結果、`usage_path` は振り分けた回数を保存するファイル（ここではまだ読まない）
+    pub fn new(config_path: PathBuf, cache_path: PathBuf, usage_path: PathBuf) -> Self {
         let (config, load_error) = match config::load_or_create(&config_path) {
             Ok(c) => (c, None),
             Err(e) => (Config::default(), Some(e.to_string())),
@@ -71,7 +76,7 @@ impl AppState {
         let prefetcher =
             Prefetcher::start(workers, cache.clone(), Arc::new(move |p: &Path| make_preview(&loader_registry, p)));
         let prints = Arc::new(PrintStore::new(cache_path));
-        AppState {
+        let state = AppState {
             config_path,
             config: Mutex::new(ConfigState { config, load_error }),
             session: Mutex::new(None),
@@ -91,10 +96,14 @@ impl AppState {
             }))),
             prints,
             references: Mutex::new(ReferenceSet::default()),
+            usage: Arc::new(UsageLog::new(usage_path)),
+            config_text: Mutex::new(None),
             prefetcher,
             allow_exit: AtomicBool::new(false),
             next_generation: AtomicU64::new(1),
-        }
+        };
+        state.remember_config_file();
+        state
     }
 
     pub fn config(&self) -> MutexGuard<'_, ConfigState> {
@@ -146,6 +155,42 @@ impl AppState {
                 _ => to,
             };
             self.prints.copy_record(&from, &to, now);
+        }
+    }
+
+    /// 今の設定ファイルの中身を、アプリが知っている内容として覚える（アプリが読んだ・書いた直後に呼ぶ）
+    pub fn remember_config_file(&self) {
+        let text = std::fs::read_to_string(&self.config_path).ok();
+        *self.config_text.lock().unwrap_or_else(|e| e.into_inner()) = text;
+    }
+
+    /// 設定ファイルが外部で変更されていれば、その中身。ファイルがなければ変わっていない扱い
+    pub fn external_config_change(&self) -> Option<String> {
+        let now = std::fs::read_to_string(&self.config_path).ok()?;
+        let known = self.config_text.lock().unwrap_or_else(|e| e.into_inner());
+        (known.as_deref() != Some(now.as_str())).then_some(now)
+    }
+
+    /// 設定ファイルの外部での変更を画面に知らせるか。同じ変更では 1 回だけ知らせる
+    /// （`notified` は前回確かめたときの変更。呼び出し側が持ち回る）
+    pub fn config_change_to_notify(&self, notified: &mut Option<String>) -> bool {
+        let change = self.external_config_change();
+        let notify = change.is_some() && change != *notified;
+        *notified = change;
+        notify
+    }
+
+    /// 振り分けた回数を書き出す。失敗しても仕分けは止めない
+    pub fn save_usage(&self) {
+        if let Err(e) = self.usage.save(usage::today()) {
+            eprintln!("振り分けた回数を保存できませんでした: {e}");
+        }
+    }
+
+    /// 新しく数えた件数がたまっていたら書き出す
+    pub fn save_usage_if_due(&self) {
+        if self.usage.unsaved() >= usage::SAVE_EVERY {
+            self.save_usage();
         }
     }
 
